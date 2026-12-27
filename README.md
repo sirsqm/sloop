@@ -47,7 +47,7 @@ fn fib(n: i64) -> i64:
     => proven
 ```
 
-A `spec fn` takes one `i64` with a fixed range of at most 1000 values. The compiler
+A `spec fn` takes one `i64` with a fixed range of at most 1001 values. The compiler
 evaluates it for the whole range, so the prover needs no induction.
 
 When something cannot be proven, the message shows values that break it:
@@ -79,6 +79,30 @@ Code that moves elements by assignment (as a classic insertion sort does) cannot
 this way; it gets a runtime check that compares sorted copies.
 
 A boolean `spec fn` is one `return` and may use earlier ones, but not itself.
+
+## Rules worth knowing
+
+- **Booleans** are `True` and `False`. `print(x)` takes one `i64`, `f64` or `bool`.
+- **Builtins:** `len`, `zeros`, `float`, `swap`, `print`, `range`; in contracts `all`, `old`,
+  `permutation`. There is no `min`, `max`, `abs`, `break` or `continue`.
+- **Calls** are reasoned about only through `requires` and `ensures`, also recursive ones.
+  A caller learns nothing from the body. Lists are passed by name. A function that modifies
+  lists is called alone or as `x = f(xs)`.
+- **`assert`** is a contract: unbounded integers, and it may help the prover as a hint.
+- **Loop invariants** are checked before the first iteration and after every iteration. In
+  `for i in range(a, b)` they hold with `i = a` at the start and `i = max(a, b)` at the end,
+  so they must make sense for an empty range and an empty list too.
+- **A warning with values** (`fails for n = 3`) means the prover found a state that breaks
+  the claim. **"could not decide"** means it gave up, which says nothing about whether the
+  claim is true. Nonlinear arithmetic is where this happens most.
+
+## Can an AI write it?
+
+One test so far: an AI with only this README and the compiler got 10 tasks with fixed
+contracts and wrote bodies and invariants. It fully proved 8. Its failures led to fixes
+(a second solver strategy, `assert` semantics, clearer messages); with them a ninth proves.
+The open one asks Z3 to match a closed formula against a `spec fn` with 1001 values.
+This is one run of one model on small tasks, not a general result.
 
 ## Benchmarks
 

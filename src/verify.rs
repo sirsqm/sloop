@@ -89,6 +89,9 @@ struct Verifier<'a> {
     prelude: &'a str,
     /// Off while assuming a callee's contract, which was checked in the callee.
     check_wd: bool,
+    in_assert: bool,
+    /// The current assert reads something that may not exist.
+    assert_undefined: bool,
     fns: &'a HashMap<&'a str, &'a Function>,
     f: &'a Function,
     decls: Vec<String>,
@@ -124,6 +127,8 @@ pub fn verify(program: &Program, types: &Types, specs: &[SpecTable], use_cache: 
             solver: &mut solver,
             prelude: &prelude,
             check_wd: true,
+            in_assert: false,
+            assert_undefined: false,
             fns: &map,
             f,
             decls: Vec::new(),
@@ -256,7 +261,7 @@ impl<'a> Verifier<'a> {
             self.failed.insert(key);
             let what = match self.counterexample(&goal)? {
                 Some(c) => format!("{what}; fails for {c}"),
-                None => what.to_string(),
+                None => format!("{what}; the prover could not decide (no counterexample)"),
             };
             self.report.unproven.push((line, what));
         }
@@ -270,7 +275,14 @@ impl<'a> Verifier<'a> {
             return Ok(());
         }
         if !self.prove(&goal)? {
-            return Err(Error::new(line, format!("contract is not well-defined: {what}")));
+            // An assert keeps its runtime check instead of being rejected.
+            if self.in_assert {
+                self.assert_undefined = true;
+                return Ok(());
+            }
+            let example = self.counterexample(&goal)?.map(|c| format!(", for example with {c}")).unwrap_or_default();
+            let note = "; invariants are also checked before the first iteration and after the last";
+            return Err(Error::new(line, format!("contract is not well-defined: {what}{example}{note}")));
         }
         self.assume.push(goal);
         Ok(())
@@ -520,8 +532,18 @@ impl<'a> Verifier<'a> {
                 return Ok(false);
             }
             StmtKind::Assert(e) => {
-                let t = self.expr(e, false)?;
-                self.oblige((s.id, Kind::Assert), s.line, t, "assert")?;
+                let spec = !calls_code(e, self.fns, self.structs);
+                self.in_assert = true;
+                self.assert_undefined = false;
+                let t = self.expr(e, spec);
+                self.in_assert = false;
+                let t = t?;
+                if self.assert_undefined {
+                    self.failed.insert((s.id, Kind::Assert));
+                    self.report.unproven.push((s.line, "assert; it may read outside a list or divide by zero".into()));
+                } else {
+                    self.oblige((s.id, Kind::Assert), s.line, t, "assert")?;
+                }
             }
             StmtKind::Print(e) => {
                 self.expr(e, false)?;
@@ -880,5 +902,18 @@ fn overwritten(stmts: &[Stmt], fns: &HashMap<&str, &Function>, out: &mut std::co
             StmtKind::While { body, .. } | StmtKind::For { body, .. } => overwritten(body, fns, out),
             _ => {}
         }
+    }
+}
+
+/// Whether an expression calls a function or builds a struct.
+fn calls_code(e: &Expr, fns: &HashMap<&str, &Function>, structs: &[StructDef]) -> bool {
+    let go = |a: &Expr| calls_code(a, fns, structs);
+    match &e.kind {
+        ExprKind::Call(n, args) => {
+            fns.contains_key(n.as_str()) || structs.iter().any(|s| &s.name == n) || args.iter().any(go)
+        }
+        ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::ToFloat(a) | ExprKind::Field(a, _) | ExprKind::Index(_, a) => go(a),
+        ExprKind::Binary(_, a, b) => go(a) || go(b),
+        _ => false,
     }
 }

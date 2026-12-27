@@ -9,6 +9,8 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
+const STRATEGIES: [&str; 2] = ["(check-sat-using smt)", "(check-sat)"];
+
 pub struct Solver {
     /// Z3, its input and the lines it prints (read by a helper thread).
     proc: Option<(Child, ChildStdin, Receiver<String>)>,
@@ -52,8 +54,19 @@ impl Solver {
         if self.cache.contains(&k) {
             return Ok(true);
         }
-        let Some(answer) = self.ask(query, true)? else { return Ok(false) };
-        let proven = answer == ["unsat"];
+        // Neither Z3 strategy wins everywhere. The `smt` tactic settles some
+        // nonlinear goals instantly on which the default gives up.
+        let mut proven = false;
+        for check in STRATEGIES {
+            let attempt = query.replace("(check-sat)", check);
+            match self.ask(&attempt, true)? {
+                Some(a) if a == ["unsat"] => proven = true,
+                Some(a) if a != ["sat"] => continue,
+                None => continue,
+                _ => {}
+            }
+            break;
+        }
         if proven {
             self.cache.insert(k.clone());
             self.new.push(k);
@@ -114,7 +127,14 @@ impl Solver {
 
     /// If `query` is satisfiable, the values of `terms` in one solution.
     pub fn model(&mut self, query: &str, terms: &[String]) -> Result<Option<Vec<String>>, Error> {
-        if self.ask(query, true)?.is_none_or(|a| a != ["sat"]) {
+        let mut sat = false;
+        for check in STRATEGIES {
+            if self.ask(&query.replace("(check-sat)", check), true)?.is_some_and(|a| a == ["sat"]) {
+                sat = true;
+                break;
+            }
+        }
+        if !sat {
             return Ok(None);
         }
         let mut values = Vec::new();

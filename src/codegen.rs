@@ -337,6 +337,21 @@ impl<'a> Gen<'a> {
     }
 
     /// Address and element type of `name[idx]`.
+    fn calls_code(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Call(n, args) => {
+                self.fns.contains_key(n.as_str())
+                    || self.structs.iter().any(|s| &s.name == n)
+                    || args.iter().any(|a| self.calls_code(a))
+            }
+            ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::ToFloat(a) | ExprKind::Field(a, _) | ExprKind::Index(_, a) => {
+                self.calls_code(a)
+            }
+            ExprKind::Binary(_, a, b) => self.calls_code(a) || self.calls_code(b),
+            _ => false,
+        }
+    }
+
     fn list(&mut self, name: &str) -> (String, String, Elem) {
         if let Some(n) = name.strip_prefix("$old.") {
             self.old_used.insert(n.to_string());
@@ -507,8 +522,14 @@ impl<'a> Gen<'a> {
                 return false;
             }
             StmtKind::Assert(e) => {
-                let c = self.expr(e);
-                if !self.is_proven(s.id, Kind::Assert) {
+                if self.calls_code(e) {
+                    // The calls may have effects, so they always run.
+                    let c = self.expr(e);
+                    if !self.is_proven(s.id, Kind::Assert) {
+                        self.guard(&c, s.line, "assert");
+                    }
+                } else if !self.is_proven(s.id, Kind::Assert) {
+                    let c = self.spec(e);
                     self.guard(&c, s.line, "assert");
                 }
             }

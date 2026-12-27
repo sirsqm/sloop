@@ -255,3 +255,18 @@ fn predicate_names_do_not_capture() {
     let pred = "spec fn below(xs: list[i64], limit: i64) -> bool:\n    return all(xs[k] < limit for k in range(len(xs)))\n";
     traps("capture", &format!("{pred}fn f(xs: list[i64], k: i64):\n    requires k == 0\n    ensures below(xs, k)\n    return\nfn main() uses io:\n    a = [1]\n    f(a, 0)\n"));
 }
+
+/// Cases found by letting an AI write Sloop from the README alone.
+#[test]
+fn found_by_a_fresh_user() {
+    // Z3's default strategy times out on this; the `smt` tactic proves it.
+    prints(
+        "isqrt",
+        "fn isqrt(n: i64) -> i64:\n    requires 0 <= n <= 1000000000000000000\n    ensures result * result <= n < (result + 1) * (result + 1)\n    lo = 0\n    hi = 1000000000\n    while lo < hi:\n        invariant 0 <= lo <= hi <= 1000000000\n        invariant lo * lo <= n\n        invariant n < (hi + 1) * (hi + 1)\n        mid = lo + (hi - lo + 1) // 2\n        if mid * mid <= n:\n            lo = mid\n        else:\n            hi = mid - 1\n    return lo\nfn main() uses io:\n    print(isqrt(99))\n",
+        "9\n",
+    );
+    // assert uses unbounded integers, like every contract.
+    prints("assert_math", "fn f(x: i64):\n    requires x > 0\n    assert x * x * x > 0\nfn main() uses io:\n    f(9000000000)\n    print(1)\n", "1\n");
+    traps("assert_outside", &main_with("xs = [1]\ni = 3\nassert xs[i] == xs[i]"));
+    rejects("lowercase_bool", "fn f():\n    assert true\n", "True and False");
+}

@@ -6,7 +6,7 @@
 use crate::ast::*;
 use crate::Error;
 
-const MAX_DOMAIN: i64 = 1000;
+const MAX_DOMAIN: i64 = 1001;
 const MAX_STEPS: u64 = 1_000_000;
 
 pub struct SpecTable {
@@ -64,7 +64,11 @@ fn domain(f: &Function) -> Result<(i64, i64), Error> {
     });
     match (lo, hi) {
         (Some(lo), Some(hi)) if lo <= hi && hi.checked_sub(lo).is_some_and(|d| d < MAX_DOMAIN) => Ok((lo, hi)),
-        _ => Err(bad(f.line, format!("spec fn '{}': the range must hold 1 to {MAX_DOMAIN} values", f.name))),
+        (Some(lo), Some(hi)) => Err(bad(
+            f.line,
+            format!("spec fn '{}': the range {lo}..={hi} must hold 1 to {MAX_DOMAIN} values", f.name),
+        )),
+        _ => Err(shape()),
     }
 }
 

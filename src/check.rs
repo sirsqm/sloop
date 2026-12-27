@@ -242,7 +242,12 @@ impl<'a> Ctx<'a> {
                 Ok(true)
             }
             StmtKind::Assert(e) => {
-                self.expect(e, Type::Bool)?;
+                // A contract (unbounded integers), unless it calls a function of the program.
+                if self.calls_code(e) {
+                    self.expect(e, Type::Bool)?;
+                } else {
+                    self.spec(e)?;
+                }
                 Ok(false)
             }
             StmtKind::Print(e) => {
@@ -264,10 +269,26 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    fn calls_code(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Call(n, args) => {
+                self.fns.contains_key(n.as_str())
+                    || self.structs.iter().any(|s| &s.name == n)
+                    || args.iter().any(|a| self.calls_code(a))
+            }
+            ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::ToFloat(a) | ExprKind::Field(a, _) | ExprKind::Index(_, a) => {
+                self.calls_code(a)
+            }
+            ExprKind::Binary(_, a, b) => self.calls_code(a) || self.calls_code(b),
+            _ => false,
+        }
+    }
+
     fn lookup(&self, name: &str, line: usize) -> R<Var> {
         self.vars.get(name).cloned().ok_or_else(|| {
             let msg = match name.strip_prefix("$old.") {
                 Some(n) => format!("old({n}) needs a list parameter and is not allowed in requires"),
+                None if name == "true" || name == "false" => format!("'{name}' is not defined, booleans are True and False"),
                 None => format!("'{name}' is not defined"),
             };
             Error::new(line, msg)
@@ -305,7 +326,10 @@ impl<'a> Ctx<'a> {
             self.types.insert(e.id, Type::Struct(i));
             return Ok(Type::Struct(i));
         }
-        let callee = *self.fns.get(name.as_str()).ok_or_else(|| err(format!("unknown function '{name}'")))?;
+        let callee = *self.fns.get(name.as_str()).ok_or_else(|| {
+            let hint = if ["min", "max", "abs", "sum", "int"].contains(&name.as_str()) { " (there is no such builtin, write it yourself)" } else { "" };
+            err(format!("unknown function '{name}'{hint}"))
+        })?;
         if name == "main" {
             return Err(err("main cannot be called".into()));
         }
@@ -316,7 +340,7 @@ impl<'a> Ctx<'a> {
             return Err(err(format!("'{name}' expects {} arguments", callee.params.len())));
         }
         if !whole && callee.params.iter().any(|p| p.mutable) {
-            return Err(err(format!("'{name}' modifies lists and must stand alone on its line")));
+            return Err(err(format!("'{name}' modifies lists, so write the call alone or as 'x = {name}(...)', not inside an expression")));
         }
         for (i, (a, p)) in args.iter().zip(&callee.params).enumerate() {
             if !matches!(p.ty, Type::List(_)) {
@@ -324,7 +348,7 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let ExprKind::Var(n) = &a.kind else {
-                return Err(err("a list must be passed by name".into()));
+                return Err(err("a list must be passed by name: assign it first, as in 'xs = [1, 2]'".into()));
             };
             if n.starts_with("$old.") {
                 return Err(err("old(...) is only allowed in contracts".into()));

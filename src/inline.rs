@@ -122,6 +122,7 @@ impl Expand {
                     self.all(invariants)?;
                     self.block(body)?;
                 }
+                StmtKind::Assert(e) => *e = self.expr(e)?,
                 _ => {}
             }
         }
