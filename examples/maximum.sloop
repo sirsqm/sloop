@@ -1,0 +1,14 @@
+# Der Vertrag sagt, was "Maximum" bedeutet. Der Mensch prüft nur diese Zeilen.
+fn maximum(xs: list[i64]) -> i64:
+    requires len(xs) > 0
+    ensures all(xs[k] <= result for k in range(len(xs)))
+    best = xs[0]
+    for i in range(1, len(xs)):
+        invariant all(xs[k] <= best for k in range(i))
+        if xs[i] > best:
+            best = xs[i]
+    return best
+
+fn main() uses io:
+    xs = [3, 9, 2, 7]
+    print(maximum(xs))

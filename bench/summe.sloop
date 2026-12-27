@@ -1,0 +1,11 @@
+# Vollständig bewiesen: kein Überlauf, jeder Index gültig.
+fn summe(xs: list[i64]) -> i64:
+    requires len(xs) <= 1000000
+    requires all(-1000000 <= xs[i] <= 1000000 for i in range(len(xs)))
+    ensures -1000000 * len(xs) <= result <= 1000000 * len(xs)
+    total = 0
+    for i in range(len(xs)):
+        invariant -1000000 * i <= total <= 1000000 * i
+        total += xs[i]
+    return total
+

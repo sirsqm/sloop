@@ -1,0 +1,8 @@
+[package]
+name = "sloop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Liest sich wie Python, kompiliert nativ, prüft Verträge mit Z3"
+
+[dependencies]
