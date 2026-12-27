@@ -26,33 +26,39 @@ Every index, every arithmetic operation and every contract is an obligation.
 
 ## Benchmarks
 
-`python3 bench/run.py` builds 12 programs in Sloop, C and safe Rust, checks that all
+`python3 bench/run.py` builds 13 programs in Sloop, C and safe Rust, checks that all
 variants return the same result, and prints this table. Time relative to C, lower is better.
+Every variant is built with three code layouts and the median is reported.
 
 | Program | C (ms) | Rust | Sloop | Sloop, all checks | Obligations |
 |---|---|---|---|---|---|
-| sum | 18.9 | 1.00x | 1.00x | 23.68x | 4 proven |
-| dot | 50.4 | 1.00x | 1.00x | 1.00x | 2 proven |
-| saxpy | 90.9 | 0.99x | 0.99x | 1.00x | 4 proven |
-| matmul | 38.9 | 1.01x | 1.00x | 4.87x | 20 proven |
-| prefix_sum | 25.6 | 0.99x | 1.00x | 3.99x | 5 proven |
-| insertion_sort | 35.0 | 1.34x | 1.00x | 1.39x | 15 proven |
-| binary_search | 132.3 | 0.72x | 0.81x | 0.94x | 15 proven |
-| sieve | 76.2 | 1.09x | 1.01x | 1.01x | 10 proven |
-| fib | 23.5 | 0.80x | **1.90x** | 1.60x | 7 proven, 1 checked |
-| collatz | 67.7 | 1.00x | **1.59x** | 1.72x | 8 proven, 2 checked |
-| mandelbrot | 15.2 | 1.00x | 1.05x | 1.06x | 8 proven |
-| particle | 92.9 | 1.00x | 1.00x | 1.00x | 1 proven |
+| sum | 18.5 | 0.99x | 0.99x | 23.31x | 4 proven |
+| dot | 49.6 | 0.99x | 1.00x | 1.02x | 2 proven |
+| saxpy | 87.3 | 1.02x | 1.03x | 1.04x | 4 proven |
+| matmul | 34.7 | 0.99x | 1.12x | 5.14x | 20 proven |
+| prefix_sum | 25.4 | 1.00x | 1.00x | 3.86x | 5 proven |
+| insertion_sort | 34.1 | 1.37x | 1.02x | 1.42x | 15 proven |
+| binary_search | 132.3 | 0.71x | 0.78x | 0.93x | 15 proven |
+| sieve | 75.0 | 1.10x | 1.01x | 1.01x | 10 proven |
+| fib | 22.9 | 0.83x | **1.70x** | 1.57x | 7 proven, 1 checked |
+| fib_bounded | 22.1 | 0.86x | 0.82x | 9.15x | 90 proven |
+| collatz | 64.0 | 0.98x | **1.51x** | 1.73x | 8 proven, 2 checked |
+| mandelbrot | 14.5 | 1.04x | 1.09x | 1.04x | 8 proven |
+| particle | 85.7 | 0.96x | 0.95x | 1.02x | 1 proven |
 
 **Reading it honestly**
 
-- 9 of 12 programs are within 5% of C. `binary_search` is faster than the C version here.
-- `fib` and `collatz` are clearly slower. Each keeps an overflow check that Z3 cannot
-  discharge. C and Rust (release mode) simply do not check overflow.
-- `fib` with proofs is even slower than with all checks. Runtime checks also tell LLVM
-  facts that proofs currently do not pass on. This is an open problem.
-- Proofs matter where checks block vectorization (`sum`, `matmul`, `prefix_sum`). In
-  floating point loops such as `dot`, checks cost almost nothing.
+- 9 of 13 programs are at most 5% slower than C. `matmul` (12%) and `mandelbrot` (9%) are
+  a bit behind, `fib` and `collatz` clearly.
+- One leftover check can matter a lot. In `fib` the overflow check on the addition stops
+  LLVM from turning one of the two recursive calls into a loop. `fib_bounded` is the same
+  function with a longer contract that lets Z3 rule out overflow, and the gap is gone.
+  C and Rust (release mode) simply do not check overflow.
+- Small differences are noise from code layout. In `fib` the build with 7 of 8 obligations
+  proven can be slower than the fully checked one, although its machine code is shorter.
+  With another function alignment the order flips.
+- Proofs matter most where checks block an optimization (`sum`, `matmul`, `prefix_sum`,
+  `fib_bounded`). In floating point loops such as `dot`, checks cost almost nothing.
 - These are small kernels written for this project, on one shared cloud machine
   (x86_64, Clang 18, `-O3 -march=native`, C with `-ffp-contract=off`).
 
@@ -119,7 +125,8 @@ One Z3 process serves all obligations. Successful proofs are cached in `~/.cache
 
 ## Next
 
-1. Pass proven facts on to LLVM, so proofs never make code slower
+1. A way to state inductive bounds briefly, so that contracts like the one in
+   `fib_bounded` are not needed
 2. Lists of structs with a selectable layout
 3. Extend the fuzzer to floats, structs and returned lists
 4. `spec fn` / `refines`: a simple reference verifies the fast version

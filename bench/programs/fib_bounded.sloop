@@ -1,0 +1,53 @@
+# Same as fib.sloop, but with a bound for every n. That is enough for Z3 to prove
+# that the addition cannot overflow, so no check is left. (The table was generated.)
+fn fib(n: i64) -> i64:
+    requires 0 <= n <= 40
+    ensures 0 <= result
+    ensures n != 0 or result <= 0
+    ensures n != 1 or result <= 1
+    ensures n != 2 or result <= 1
+    ensures n != 3 or result <= 2
+    ensures n != 4 or result <= 3
+    ensures n != 5 or result <= 5
+    ensures n != 6 or result <= 8
+    ensures n != 7 or result <= 13
+    ensures n != 8 or result <= 21
+    ensures n != 9 or result <= 34
+    ensures n != 10 or result <= 55
+    ensures n != 11 or result <= 89
+    ensures n != 12 or result <= 144
+    ensures n != 13 or result <= 233
+    ensures n != 14 or result <= 377
+    ensures n != 15 or result <= 610
+    ensures n != 16 or result <= 987
+    ensures n != 17 or result <= 1597
+    ensures n != 18 or result <= 2584
+    ensures n != 19 or result <= 4181
+    ensures n != 20 or result <= 6765
+    ensures n != 21 or result <= 10946
+    ensures n != 22 or result <= 17711
+    ensures n != 23 or result <= 28657
+    ensures n != 24 or result <= 46368
+    ensures n != 25 or result <= 75025
+    ensures n != 26 or result <= 121393
+    ensures n != 27 or result <= 196418
+    ensures n != 28 or result <= 317811
+    ensures n != 29 or result <= 514229
+    ensures n != 30 or result <= 832040
+    ensures n != 31 or result <= 1346269
+    ensures n != 32 or result <= 2178309
+    ensures n != 33 or result <= 3524578
+    ensures n != 34 or result <= 5702887
+    ensures n != 35 or result <= 9227465
+    ensures n != 36 or result <= 14930352
+    ensures n != 37 or result <= 24157817
+    ensures n != 38 or result <= 39088169
+    ensures n != 39 or result <= 63245986
+    ensures n != 40 or result <= 102334155
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn kernel(a: list[i64], b: mut list[i64], n: i64) -> i64:
+    requires 0 <= n <= 40
+    return fib(n)
