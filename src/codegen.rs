@@ -500,9 +500,14 @@ impl<'a> Gen<'a> {
                         }
                     }
                     Div | Mod => {
+                        // The zero check comes first: the sign fact only holds once it passed.
                         if !self.is_proven(e.id, Kind::DivZero) {
                             let ok = self.val(format!("icmp ne i64 {b}, 0"));
                             self.guard(&ok, e.line, "division by zero check");
+                        }
+                        if self.is_proven(e.id, Kind::NonNegative) {
+                            let i = if *op == Div { "udiv" } else { "urem" };
+                            return self.val(format!("{i} i64 {a}, {b}"));
                         }
                         if *op == Div {
                             if !self.is_proven(e.id, Kind::Overflow) {

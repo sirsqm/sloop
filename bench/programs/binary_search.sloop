@@ -1,0 +1,22 @@
+fn contains(a: list[i64], x: i64) -> bool:
+    requires len(a) <= 1000000000
+    lo = 0
+    hi = len(a)
+    while lo < hi:
+        invariant 0 <= lo <= hi <= len(a)
+        mid = lo + (hi - lo) // 2
+        if a[mid] < x:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo < len(a) and a[lo] == x
+
+fn kernel(a: list[i64], b: mut list[i64], n: i64) -> i64:
+    requires len(a) <= 1000000000
+    requires 0 <= n <= 1000000
+    hits = 0
+    for q in range(n):
+        invariant 0 <= hits <= q
+        if contains(a, q * 7 % 30011):
+            hits += 1
+    return hits

@@ -1,8 +1,8 @@
-#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 
-int64_t sl_sum(const int64_t *xs, int64_t len);
+R sl_kernel(const T *a, long na, T *b, long nb, long n);
 
 static double now(void) {
     struct timespec t;
@@ -11,19 +11,16 @@ static double now(void) {
 }
 
 int main(void) {
-    static int64_t xs[4096];
-    for (int i = 0; i < 4096; i++) xs[i] = i % 2001 - 1000;
-    double best = 1e9;
-    int64_t sink = 0;
-    for (int run = 0; run < 7; run++) {
+    T *a = malloc(sizeof(T) * NA), *b = malloc(sizeof(T) * NB);
+    for (long i = 0; i < NA; i++) a[i] = INIT_A;
+    double best = 1e9, sink = 0;
+    for (int run = 0; run < 5; run++) {
+        for (long i = 0; i < NB; i++) b[i] = 1;
         double t = now();
-        for (int r = 0; r < 200000; r++) {
-            xs[r % 4096] ^= 1; /* stops the calls from being merged */
-            sink += sl_sum(xs, 4096);
-        }
+        for (long r = 0; r < REPS; r++) sink += (double)sl_kernel(a, NA, b, NB, N);
         double d = now() - t;
         if (d < best) best = d;
     }
-    printf("%.3f s   (checksum %lld)\n", best, (long long)sink);
+    printf("%.6f %.17g\n", best, sink);
     return 0;
 }

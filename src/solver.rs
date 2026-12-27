@@ -5,10 +5,13 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
 
 pub struct Solver {
-    proc: Option<(Child, ChildStdin, BufReader<ChildStdout>)>,
+    /// Z3, its input and the lines it prints (read by a helper thread).
+    proc: Option<(Child, ChildStdin, Receiver<String>)>,
     cache: HashSet<String>,
     file: Option<PathBuf>,
     new: Vec<String>,
@@ -59,22 +62,36 @@ impl Solver {
                 .map_err(|e| Error::new(0, format!("could not start Z3 ({e}). Install z3 or use --no-verify.")))?;
             let stdin = child.stdin.take().unwrap();
             let stdout = BufReader::new(child.stdout.take().unwrap());
-            self.proc = Some((child, stdin, stdout));
+            let (send, lines) = channel();
+            std::thread::spawn(move || {
+                for line in stdout.lines().map_while(Result::ok) {
+                    if send.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.proc = Some((child, stdin, lines));
         }
-        let (_, stdin, stdout) = self.proc.as_mut().unwrap();
-        write!(stdin, "(reset)\n(set-option :timeout 5000)\n{query}(echo \"sloop-done\")\n").map_err(io)?;
+        let (child, stdin, lines) = self.proc.as_mut().unwrap();
+        // Time limit per obligation in milliseconds. A timeout only means "not proven".
+        let limit: u64 = std::env::var("SLOOP_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(5000);
+        write!(stdin, "(reset)\n(set-option :timeout {limit})\n{query}(echo \"sloop-done\")\n").map_err(io)?;
         stdin.flush().map_err(io)?;
+        // Z3 does not always honor its own limit, so enforce one from outside.
+        let deadline = Instant::now() + Duration::from_millis(limit + 1000);
         let mut answer = Vec::new();
         loop {
-            let mut line = String::new();
-            if stdout.read_line(&mut line).map_err(io)? == 0 {
-                return Err(Error::new(0, "Z3 exited unexpectedly"));
+            match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) if line.trim() == "sloop-done" => break,
+                Ok(line) => answer.push(line.trim().to_string()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.proc = None;
+                    return Ok(false);
+                }
+                Err(_) => return Err(Error::new(0, "Z3 exited unexpectedly")),
             }
-            let line = line.trim().to_string();
-            if line == "sloop-done" {
-                break;
-            }
-            answer.push(line);
         }
         if answer.iter().any(|l| l.starts_with("(error")) {
             return Err(Error::new(0, format!("internal error in SMT query: {}", answer.join(" "))));

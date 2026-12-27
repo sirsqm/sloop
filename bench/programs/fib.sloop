@@ -1,0 +1,11 @@
+# The overflow check on the addition remains: Z3 has no bound for fib.
+fn fib(n: i64) -> i64:
+    requires 0 <= n <= 40
+    ensures 0 <= result
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn kernel(a: list[i64], b: mut list[i64], n: i64) -> i64:
+    requires 0 <= n <= 40
+    return fib(n)

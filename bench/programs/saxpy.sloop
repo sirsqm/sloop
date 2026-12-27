@@ -1,0 +1,6 @@
+fn kernel(a: list[f64], b: mut list[f64], n: i64) -> f64:
+    requires len(a) == len(b)
+    requires len(b) > 0
+    for i in range(len(a)):
+        b[i] = 0.5 * a[i] + b[i]
+    return b[0]

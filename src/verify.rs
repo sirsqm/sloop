@@ -21,6 +21,8 @@ pub enum Kind {
     Ensures(usize),
     InvEntry(usize),
     InvKeep(usize),
+    /// Not an obligation: dividend >= 0 and divisor > 0, so unsigned division works.
+    NonNegative,
 }
 
 pub type Key = (usize, Kind);
@@ -28,6 +30,8 @@ pub type Key = (usize, Kind);
 #[derive(Default)]
 pub struct Report {
     pub proven: HashSet<Key>,
+    /// Facts that only help the optimizer.
+    pub hints: HashSet<Key>,
     /// Not proven: (line, description). A runtime check stays there.
     pub unproven: Vec<(usize, String)>,
 }
@@ -119,6 +123,7 @@ pub fn verify(program: &Program, types: &Types, use_cache: bool) -> R<Report> {
         let failed = v.failed;
         total.proven.extend(v.report.proven.into_iter().filter(|k| !failed.contains(k)));
         total.unproven.extend(v.report.unproven);
+        total.hints.extend(v.report.hints);
     }
     Ok(total)
 }
@@ -576,6 +581,9 @@ impl<'a> Verifier<'a> {
                             self.must(e.line, goal, "possible division by zero")?;
                         } else {
                             self.oblige((e.id, Kind::DivZero), e.line, goal, "divisor is not zero")?;
+                            if self.prove(&format!("(and (>= {a} 0) (> {b} 0))"))? {
+                                self.report.hints.insert((e.id, Kind::NonNegative));
+                            }
                         }
                         // floor division as in Python; SMT-LIB does this for positive divisors
                         let q = format!("(ite (> {b} 0) (div {a} {b}) (div (- {a}) (- {b})))");

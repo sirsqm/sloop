@@ -1,0 +1,13 @@
+# a holds two n*n matrices back to back, b receives their product.
+fn kernel(a: list[f64], b: mut list[f64], n: i64) -> f64:
+    requires 0 < n <= 1000
+    requires len(a) == 2 * n * n
+    requires len(b) == n * n
+    for i in range(n):
+        for j in range(n):
+            b[i * n + j] = 0.0
+        for k in range(n):
+            x = a[i * n + k]
+            for j in range(n):
+                b[i * n + j] = b[i * n + j] + x * a[n * n + k * n + j]
+    return b[n * n - 1]

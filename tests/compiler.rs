@@ -162,3 +162,10 @@ fn for_each_and_returned_lists() {
     rejects("shadow", "fn f(xs: list[i64]):\n    x = 1\n    for x in xs:\n        return\n", "already in use");
     rejects("int_float", "fn f() -> f64:\n    return 1 + 1.0\n", "expected i64");
 }
+
+/// Found by the fuzzer: the sign hint must not remove the zero check.
+#[test]
+fn division_by_known_zero() {
+    traps("known_zero", &main_with("v = 0\nx = 3 // v"));
+    traps("known_zero_mod", &main_with("v = 0\nx = 3 % v"));
+}

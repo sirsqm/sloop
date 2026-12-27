@@ -1,0 +1,15 @@
+fn kernel(a: list[i64], b: mut list[i64], n: i64) -> i64:
+    requires 2 <= len(b) <= 1000000
+    for i in range(len(b)):
+        b[i] = 0
+    count = 0
+    for p in range(2, len(b)):
+        invariant 0 <= count <= p - 2
+        if b[p] == 0:
+            count += 1
+            m = p * p
+            while m < len(b):
+                invariant m >= 0
+                b[m] = 1
+                m += p
+    return count

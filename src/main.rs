@@ -94,7 +94,7 @@ fn compile(path: &str, o: &Opts) -> Result<String, ()> {
             return Err(());
         }
     }
-    Ok(codegen::emit(&program, &types, &report.proven))
+    Ok(codegen::emit(&program, &types, &(&report.proven | &report.hints)))
 }
 
 fn clang(ir: &str, out: &Path, o: &Opts) -> Result<(), ()> {

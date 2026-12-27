@@ -7,3 +7,4 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y clang z3
       - run: cargo test --release
+      - run: python3 fuzz/fuzz.py 200
