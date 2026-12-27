@@ -169,3 +169,45 @@ fn division_by_known_zero() {
     traps("known_zero", &main_with("v = 0\nx = 3 // v"));
     traps("known_zero_mod", &main_with("v = 0\nx = 3 % v"));
 }
+
+const TRIANGLE: &str = "spec fn triangle(n: i64) -> i64:\n    requires 0 <= n <= 50\n    if n == 0:\n        return 0\n    return triangle(n - 1) + n\n";
+
+#[test]
+fn spec_functions() {
+    let good = "fn t(n: i64) -> i64:\n    requires 0 <= n <= 50\n    ensures result == triangle(n)\n    return n * (n + 1) // 2\n";
+    prints("spec_good", &format!("{TRIANGLE}{good}{}", main_with("print(t(50))")), "1275\n");
+    let wrong = "fn t(n: i64) -> i64:\n    requires 0 <= n <= 50\n    ensures result == triangle(n)\n    return n * n\n";
+    traps("spec_wrong", &format!("{TRIANGLE}{wrong}{}", main_with("print(t(3))")));
+    rejects("spec_range", &format!("{TRIANGLE}fn f(n: i64):\n    ensures triangle(n) >= 0\n    return\n"), "leave its range");
+    rejects("spec_loop", "spec fn f(n: i64) -> i64:\n    requires 0 <= n <= 5\n    return f(n)\n", "does not terminate");
+    rejects("spec_outside", "spec fn f(n: i64) -> i64:\n    requires 0 <= n <= 5\n    return f(n - 1)\n", "outside its range");
+    rejects("spec_in_code", &format!("{TRIANGLE}{}", main_with("print(triangle(3))")), "only be used in contracts");
+}
+
+#[test]
+fn struct_lists() {
+    let decl = "struct P:\n    x: i64\n    ok: bool\n";
+    prints(
+        "list_of_structs",
+        &format!("{decl}{}", main_with("ps = [P(1, True), P(2, False)]\nps[1].x += 40\np = ps[1]\np.x = 0\nprint(ps[1].x)\nprint(ps[0].ok)\nz: list[P] = zeros(3)\nprint(z[2].x)\nassert ps[1].x == 42")),
+        "42\nTrue\n0\n",
+    );
+    traps("item_stale", &format!("{decl}{}", main_with("ps = [P(1, True)]\nps[0].x = 2\nassert ps[0].x == 1")));
+    traps("item_bounds", &format!("{decl}{}", main_with("ps = [P(1, True)]\nps[1].x = 2")));
+    traps("item_loop", &format!("{decl}{}", main_with("ps = [P(1, True)]\nfor i in range(3):\n    ps[0].x += 1\nassert ps[0].x == 1")));
+}
+
+#[test]
+fn counterexamples() {
+    let out = sloop("cex", "fn f(a: i64) -> i64:\n    return a + 1\n", &["check", "--no-cache"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("fails for a = 9223372036854775807"), "{err}");
+}
+
+#[test]
+fn review_hides_bodies_and_shows_gaps() {
+    let out = sloop("review", "fn f(a: i64) -> i64:\n    ensures result > a\n    secret = a\n    return secret + 1\n", &["review"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("ensures result > a") && text.contains("NOT PROVEN"), "{text}");
+    assert!(!text.contains("secret = a"), "{text}");
+}

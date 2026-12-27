@@ -3,7 +3,9 @@ mod check;
 mod codegen;
 mod lexer;
 mod parser;
+mod review;
 mod solver;
+mod spec;
 mod verify;
 
 use std::path::{Path, PathBuf};
@@ -20,9 +22,10 @@ impl Error {
     }
 }
 
-const USAGE: &str = "Sloop 0.2
+const USAGE: &str = "Sloop 0.3
 
   sloop check <file.sloop>              check types, effects and contracts
+  sloop review <file.sloop>             show only what a human needs to read
   sloop run   <file.sloop>              compile and run
   sloop build <file.sloop> [-o <out>]   compile natively (out.o = object file only)
 
@@ -72,17 +75,29 @@ fn say(o: &Opts, level: &str, file: &str, line: usize, msg: &str) {
     }
 }
 
-fn compile(path: &str, o: &Opts) -> Result<String, ()> {
+fn compile(path: &str, o: &Opts, review: bool) -> Result<String, ()> {
     let fail = |e: Error| say(o, "error", path, e.line, &e.msg);
     let src = std::fs::read_to_string(path).map_err(|e| fail(Error::new(0, e.to_string())))?;
     let toks = lexer::lex(&src).map_err(|(l, m)| fail(Error::new(l, m)))?;
     let program = parser::Parser::new(toks).program().map_err(fail)?;
     let types = check::check(&program).map_err(fail)?;
+    let specs = spec::tables(&program.specs).map_err(fail)?;
     let report = if o.no_verify {
         verify::Report::default()
     } else {
-        verify::verify(&program, &types, !o.no_cache).map_err(fail)?
+        verify::verify(&program, &types, &specs, !o.no_cache).map_err(fail)?
     };
+    if review {
+        if o.no_verify {
+            eprintln!("sloop: review needs proofs, drop --no-verify");
+            return Err(());
+        }
+        print!("{}", review::render(&src, &program, &report.unproven));
+        if o.strict && !report.unproven.is_empty() {
+            return Err(());
+        }
+        return Ok(String::new());
+    }
     if !o.no_verify {
         let level = if o.strict { "error" } else { "warning" };
         for (line, what) in &report.unproven {
@@ -94,7 +109,7 @@ fn compile(path: &str, o: &Opts) -> Result<String, ()> {
             return Err(());
         }
     }
-    Ok(codegen::emit(&program, &types, &(&report.proven | &report.hints)))
+    Ok(codegen::emit(&program, &types, &specs, &(&report.proven | &report.hints)))
 }
 
 fn clang(ir: &str, out: &Path, o: &Opts) -> Result<(), ()> {
@@ -142,11 +157,14 @@ fn run() -> Result<u8, ()> {
         eprintln!("{USAGE}");
         return Err(());
     };
-    if !["check", "run", "build"].contains(&cmd.as_str()) {
+    if !["check", "review", "run", "build"].contains(&cmd.as_str()) {
         eprintln!("{USAGE}");
         return Err(());
     }
-    let ir = compile(file, &o)?;
+    let ir = compile(file, &o, cmd == "review")?;
+    if cmd == "review" {
+        return Ok(0);
+    }
     if o.emit_llvm {
         print!("{ir}");
         return Ok(0);

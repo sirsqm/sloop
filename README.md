@@ -3,7 +3,7 @@
 Reads like Python, compiles natively through LLVM and verifies contracts with Z3.
 Made for code that AI writes and humans review.
 
-> **Status: 0.2, an early prototype.** Not for real applications.
+> **Status: 0.3, an early prototype.** Not for real applications.
 
 ```python
 fn maximum(xs: list[i64]) -> i64:
@@ -24,6 +24,41 @@ Every index, every arithmetic operation and every contract is an obligation.
 - **Proven:** no runtime check, and LLVM may optimize harder.
 - **Not proven:** a warning and a runtime check. With `--strict` it is an error.
 
+## Reviewing code an AI wrote
+
+```sh
+sloop review examples/fibonacci.sloop
+```
+
+shows the definitions, signatures, effects and contracts, hides every function body,
+and marks each thing that was not proven. A `spec fn` is the readable definition of
+what is wanted:
+
+```python
+spec fn fibonacci(n: i64) -> i64:
+    requires 0 <= n <= 90
+    if n < 2:
+        return n
+    return fibonacci(n - 1) + fibonacci(n - 2)
+
+fn fib(n: i64) -> i64:
+    requires 0 <= n <= 90
+    ensures result == fibonacci(n)
+    => proven
+```
+
+A `spec fn` takes one `i64` with a fixed range of at most 1000 values. The compiler
+evaluates it for the whole range, so the prover needs no induction.
+
+When something cannot be proven, the message shows values that break it:
+
+```
+warning: not proven: no overflow; fails for a = 4611686018427387904, b = 1 (checked at runtime)
+```
+
+Inside loops these values describe a state the prover cannot rule out. A missing
+`invariant` can cause this even if the program never reaches that state.
+
 ## Benchmarks
 
 `python3 bench/run.py` builds 13 programs in Sloop, C and safe Rust, checks that all
@@ -32,27 +67,27 @@ Every variant is built with three code layouts and the median is reported.
 
 | Program | C (ms) | Rust | Sloop | Sloop, all checks | Obligations |
 |---|---|---|---|---|---|
-| sum | 18.5 | 0.99x | 0.99x | 23.31x | 4 proven |
-| dot | 49.6 | 0.99x | 1.00x | 1.02x | 2 proven |
-| saxpy | 87.3 | 1.02x | 1.03x | 1.04x | 4 proven |
-| matmul | 34.7 | 0.99x | 1.12x | 5.14x | 20 proven |
-| prefix_sum | 25.4 | 1.00x | 1.00x | 3.86x | 5 proven |
-| insertion_sort | 34.1 | 1.37x | 1.02x | 1.42x | 15 proven |
-| binary_search | 132.3 | 0.71x | 0.78x | 0.93x | 15 proven |
-| sieve | 75.0 | 1.10x | 1.01x | 1.01x | 10 proven |
-| fib | 22.9 | 0.83x | **1.70x** | 1.57x | 7 proven, 1 checked |
-| fib_bounded | 22.1 | 0.86x | 0.82x | 9.15x | 90 proven |
-| collatz | 64.0 | 0.98x | **1.51x** | 1.73x | 8 proven, 2 checked |
-| mandelbrot | 14.5 | 1.04x | 1.09x | 1.04x | 8 proven |
-| particle | 85.7 | 0.96x | 0.95x | 1.02x | 1 proven |
+| sum | 18.5 | 1.02x | 1.00x | 24.07x | 4 proven |
+| dot | 50.1 | 1.00x | 1.00x | 1.01x | 2 proven |
+| saxpy | 84.6 | 1.03x | 1.03x | 1.03x | 4 proven |
+| matmul | 38.9 | 0.96x | 1.00x | 4.74x | 20 proven |
+| prefix_sum | 25.4 | 0.98x | 1.00x | 4.01x | 5 proven |
+| insertion_sort | 35.0 | 1.32x | 0.96x | 1.34x | 15 proven |
+| binary_search | 129.1 | 0.74x | 0.82x | 0.93x | 15 proven |
+| sieve | 76.2 | 1.09x | 1.01x | 0.99x | 10 proven |
+| fib | 22.8 | 0.83x | **1.70x** | 1.60x | 7 proven, 1 checked |
+| fib_bounded | 21.6 | 0.87x | 0.83x | 1.93x | 8 proven |
+| collatz | 67.1 | 1.01x | **1.56x** | 1.66x | 8 proven, 2 checked |
+| mandelbrot | 15.1 | 0.99x | 1.05x | 1.06x | 8 proven |
+| particle | 92.5 | 1.00x | 1.00x | 1.00x | 1 proven |
 
 **Reading it honestly**
 
-- 9 of 13 programs are at most 5% slower than C. `matmul` (12%) and `mandelbrot` (9%) are
-  a bit behind, `fib` and `collatz` clearly.
+- 11 of 13 programs are at most 5% slower than C. `fib` and `collatz` are clearly behind.
+  Values within about 10% move between runs.
 - One leftover check can matter a lot. In `fib` the overflow check on the addition stops
   LLVM from turning one of the two recursive calls into a loop. `fib_bounded` is the same
-  function with a longer contract that lets Z3 rule out overflow, and the gap is gone.
+  function with `ensures result == fibonacci(n)`, which lets Z3 rule out overflow, and the gap is gone.
   C and Rust (release mode) simply do not check overflow.
 - Small differences are noise from code layout. In `fib` the build with 7 of 8 obligations
   proven can be slower than the fully checked one, although its machine code is shorter.
@@ -67,7 +102,7 @@ Every variant is built with three code layouts and the median is reported.
 `python3 fuzz/fuzz.py 2000` generates random programs and runs each with proofs and with
 `--no-verify`. Any difference in output, exit code or failure message is a bug. It has
 already found one: an optimization removed a needed division-by-zero check. Passing the
-fuzzer is evidence, not a proof. It does not generate floats, structs or returned lists yet.
+fuzzer is evidence, not a proof. It also covers floats, structs, lists of structs, returned lists and spec functions.
 
 ## Getting started
 
@@ -85,7 +120,7 @@ cargo test --release
 
 | | |
 |---|---|
-| Types | `i64`, `f64`, `bool`, `list[i64]`, `list[f64]`, `mut list[...]`, structs |
+| Types | `i64`, `f64`, `bool`, `list[...]` of i64, f64 or structs, `mut list[...]`, structs |
 | Creating lists | `xs = [1, 2, 3]`, `xs = zeros(n)`, `xs: list[f64] = zeros(n)` (only directly in the function body); functions may return them |
 | Control flow | `if` / `elif` / `else`, `while`, `for i in range(a, b)`, `for x in xs`, `return` |
 | Arithmetic | `+ - * // %` on i64 (floor division as in Python), `+ - * /` on f64, `float(i)`, chained comparisons |
@@ -113,7 +148,7 @@ One Z3 process serves all obligations. Successful proofs are cached in `~/.cache
 
 ## Limitations
 
-- No strings, modules or imports. Structs hold only `i64`, `f64`, `bool`; no lists of structs.
+- No strings, modules or imports. Structs hold only `i64`, `f64`, `bool`. Lists of structs are stored like C arrays.
 - No explicit SIMD, no parallelism, no `refines`.
 - No capabilities yet; the only effect is `io`.
 - Z3 often cannot prove hard contracts (time limit 5 s per obligation).
@@ -125,11 +160,10 @@ One Z3 process serves all obligations. Successful proofs are cached in `~/.cache
 
 ## Next
 
-1. A way to state inductive bounds briefly, so that contracts like the one in
-   `fib_bounded` are not needed
-2. Lists of structs with a selectable layout
-3. Extend the fuzzer to floats, structs and returned lists
-4. `spec fn` / `refines`: a simple reference verifies the fast version
+1. Lists of structs with a selectable layout (struct of arrays)
+2. `spec fn` over lists, so that sorting and searching can be specified
+3. Inductive bounds without a fixed range
+4. Modules and calling C libraries
 
 ## License
 

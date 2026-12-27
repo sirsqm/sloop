@@ -1,0 +1,24 @@
+# The human reviews the spec fn: it is the definition. The compiler computes it
+# for its whole range and proves that the fast code returns exactly that.
+spec fn fibonacci(n: i64) -> i64:
+    requires 0 <= n <= 90
+    if n < 2:
+        return n
+    return fibonacci(n - 1) + fibonacci(n - 2)
+
+fn fib(n: i64) -> i64:
+    requires 0 <= n <= 90
+    ensures result == fibonacci(n)
+    a = 0
+    b = 1
+    for i in range(n):
+        invariant a == fibonacci(i)
+        invariant i < 90 and b == fibonacci(i + 1) or i == 90
+        t = a
+        a = b
+        if i < 89:
+            b = t + b
+    return a
+
+fn main() uses io:
+    print(fib(90))

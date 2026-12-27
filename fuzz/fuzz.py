@@ -109,6 +109,41 @@ class Gen:
                 out.append(f"{pad}print({self.expr(scope)})")
         return out
 
+    def feature(self):
+        """A snippet exercising floats, structs, lists of structs, returned lists or spec fns."""
+        kind = self.r.choice(["float", "struct", "items", "returned", "spec"])
+        a, b, c = self.const(), self.const(), self.r.choice([0, 1, 2, 3])
+        n = self.fresh("q")
+        cmp = self.r.choice(["<", "<=", "==", "!=", ">="])
+        if kind == "float":
+            x = self.r.choice(["0.0", "-0.0", "1.5", "0.1", "1e308", "3.0"])
+            y = self.r.choice(["0.0", "0.2", "2.0", "-1.0", "1e308"])
+            op = self.r.choice(["+", "-", "*", "/"])
+            return [], [f"{n} = {x} {op} {y}", f"print({n})", f"assert {n} {cmp} {self.r.choice(['0.0', x, y, n])}"]
+        if kind == "struct":
+            return ["struct S" + n + ":", "    u: i64", "    w: i64"], [
+                f"{n} = S{n}({a}, {b})", f"{n}c = {n}", f"{n}.u {self.r.choice(['=', '+=', '*='])} {c}",
+                f"if {n}.w > {c}:", f"    {n}.w = {n}.u", f"print({n}.u)", f"print({n}.w)",
+                f"assert {n}c.u {cmp} {n}.u"]
+        if kind == "items":
+            return ["struct E" + n + ":", "    u: i64", "    w: i64"], [
+                f"{n} = [E{n}({a}, {b}), E{n}({c}, {c})]", f"for {n}i in range(0, 3):",
+                f"    if {n}i < {self.r.choice([2, 2, 2, 3])}:",
+                f"        {n}[{n}i].u {self.r.choice(['=', '+=', '-='])} {self.const()}",
+                f"    print({n}[{self.r.choice([0, 1])}].u)", f"assert {n}[0].u {cmp} {n}[1].u"]
+        if kind == "returned":
+            ens = self.r.choice([f"all(result[k] >= {a} for k in range(len(result)))", f"len(result) == {c}",
+                                 "len(result) >= 0", f"all(result[k] == k + {a} for k in range(len(result)))"])
+            top = ["fn mk" + n + "(m: i64) -> list[i64]:", "    requires 0 <= m <= 4", f"    ensures {ens}",
+                   "    r = zeros(m)", "    for k in range(m):", f"        r[k] = k + {a}", "    return r"]
+            return top, [f"{n} = mk{n}({c})", f"for {n}v in {n}:", f"    print({n}v)",
+                         f"assert len({n}) {cmp} {self.r.choice([c, 0, 2])}"]
+        top = ["spec fn sp" + n + "(k: i64) -> i64:", "    requires 0 <= k <= 8", "    if k == 0:",
+               f"        return {c}", f"    return sp{n}(k - 1) * 2 - {self.r.choice([0, 1])}",
+               f"fn use{n}(k: i64) -> i64:", "    requires 0 <= k <= 8",
+               f"    ensures result {cmp} sp{n}(k)", f"    return k * {self.r.choice([0, 1, 2])} + {c}"]
+        return top, [f"print(use{n}({self.r.choice([0, 1, 3, 8])}))"]
+
     def program(self):
         out, fns = [], []
         for _ in range(self.r.randint(0, 2)):
@@ -129,6 +164,11 @@ class Gen:
             xs = self.fresh("xs")
             out.append(f"    {xs} = [{', '.join(self.const() for _ in range(self.r.randint(1, 4)))}]")
             lists.append(xs)
+        if self.r.random() < 0.6:
+            for _ in range(self.r.randint(1, 3)):
+                top, body = self.feature()
+                out = top + out
+                out += ["    " + line for line in body]
         out += self.block({"ints": [], "mutable": [], "lists": lists, "fns": fns}, 1, 0, 7)
         return "\n".join(out) + "\n"
 

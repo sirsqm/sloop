@@ -5,6 +5,7 @@
 pub enum Elem {
     I64,
     F64,
+    Struct(usize),
 }
 
 impl Elem {
@@ -12,6 +13,7 @@ impl Elem {
         match self {
             Elem::I64 => Type::I64,
             Elem::F64 => Type::F64,
+            Elem::Struct(i) => Type::Struct(i),
         }
     }
 }
@@ -35,6 +37,7 @@ impl Type {
             Type::Bool => "bool",
             Type::List(Elem::I64) => "list[i64]",
             Type::List(Elem::F64) => "list[f64]",
+            Type::List(Elem::Struct(_)) => "list of structs",
             Type::Struct(_) => "struct",
             Type::Unit => "()",
         }
@@ -73,7 +76,7 @@ pub enum ExprKind {
     Float(f64),
     /// `float(i)`
     ToFloat(Box<Expr>),
-    Field(String, String),
+    Field(Box<Expr>, String),
     Bool(bool),
     Var(String),
     Neg(Box<Expr>),
@@ -116,6 +119,8 @@ pub enum StmtKind {
     },
     IndexAssign {
         name: String,
+        /// `name[index].field = value`
+        field: Option<String>,
         index: Expr,
         value: Expr,
     },
@@ -171,5 +176,6 @@ pub struct StructDef {
 
 pub struct Program {
     pub structs: Vec<StructDef>,
+    pub specs: Vec<Function>,
     pub fns: Vec<Function>,
 }

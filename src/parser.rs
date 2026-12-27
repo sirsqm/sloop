@@ -7,7 +7,7 @@ use crate::Error;
 const KEYWORDS: &[&str] = &[
     "fn", "if", "elif", "else", "while", "for", "in", "return", "assert", "requires", "ensures",
     "invariant", "uses", "mut", "and", "or", "not", "True", "False", "len", "range", "print",
-    "zeros", "all", "result", "struct", "float", "i64", "f64", "bool", "list",
+    "zeros", "all", "result", "struct", "spec", "float", "i64", "f64", "bool", "list",
 ];
 
 pub struct Parser {
@@ -98,14 +98,17 @@ impl Parser {
 
     pub fn program(&mut self) -> R<Program> {
         let mut fns = Vec::new();
+        let mut specs = Vec::new();
         while *self.peek() != Tok::Eof {
-            if self.is_kw("struct") {
+            if self.eat_kw("spec") {
+                specs.push(self.function()?);
+            } else if self.is_kw("struct") {
                 self.struct_def()?;
             } else {
                 fns.push(self.function()?);
             }
         }
-        Ok(Program { structs: std::mem::take(&mut self.structs), fns })
+        Ok(Program { structs: std::mem::take(&mut self.structs), specs, fns })
     }
 
     fn struct_def(&mut self) -> R<()> {
@@ -145,7 +148,8 @@ impl Parser {
                 let elem = match self.ty()? {
                     Type::I64 => Elem::I64,
                     Type::F64 => Elem::F64,
-                    _ => return self.err("lists can only hold i64 or f64"),
+                    Type::Struct(i) => Elem::Struct(i),
+                    _ => return self.err("lists can only hold i64, f64 or structs"),
                 };
                 self.sym("]")?;
                 Ok(Type::List(elem))
@@ -342,7 +346,8 @@ impl Parser {
             let op = self.assign_op()?;
             let mut value = self.expr()?;
             if let Some(op) = op {
-                let cur = self.mk(line, ExprKind::Field(name.clone(), field.clone()));
+                let base = self.mk(line, ExprKind::Var(name.clone()));
+                let cur = self.mk(line, ExprKind::Field(Box::new(base), field.clone()));
                 value = self.mk(line, ExprKind::Binary(op, Box::new(cur), Box::new(value)));
             }
             return Ok(StmtKind::FieldAssign { name, field, value });
@@ -350,6 +355,7 @@ impl Parser {
         if self.eat_sym("[") {
             let index = self.expr()?;
             self.sym("]")?;
+            let field = if self.eat_sym(".") { Some(self.name()?) } else { None };
             let op = self.assign_op()?;
             let mut value = self.expr()?;
             if let Some(op) = op {
@@ -357,10 +363,13 @@ impl Parser {
                     return self.err("a function call in the index is not allowed here");
                 }
                 let idx = self.renumber(&index);
-                let cur = self.mk(line, ExprKind::Index(name.clone(), Box::new(idx)));
+                let mut cur = self.mk(line, ExprKind::Index(name.clone(), Box::new(idx)));
+                if let Some(f) = &field {
+                    cur = self.mk(line, ExprKind::Field(Box::new(cur), f.clone()));
+                }
                 value = self.mk(line, ExprKind::Binary(op, Box::new(cur), Box::new(value)));
             }
-            return Ok(StmtKind::IndexAssign { name, index, value });
+            return Ok(StmtKind::IndexAssign { name, field, index, value });
         }
         let ann = if self.eat_sym(":") { Some(self.ty()?) } else { None };
         let op = self.assign_op()?;
@@ -396,6 +405,7 @@ impl Parser {
             }
             ExprKind::Index(n, i) => ExprKind::Index(n.clone(), Box::new(self.renumber(i))),
             ExprKind::ToFloat(a) => ExprKind::ToFloat(Box::new(self.renumber(a))),
+            ExprKind::Field(a, f) => ExprKind::Field(Box::new(self.renumber(a)), f.clone()),
             k => k.clone(),
         };
         self.mk(e.line, kind)
@@ -579,16 +589,18 @@ impl Parser {
         if self.is_sym("(") {
             return self.call(line, name);
         }
-        if self.eat_sym("[") {
+        let mut e = if self.eat_sym("[") {
             let i = self.expr()?;
             self.sym("]")?;
-            return Ok(self.mk(line, ExprKind::Index(name, Box::new(i))));
-        }
+            self.mk(line, ExprKind::Index(name, Box::new(i)))
+        } else {
+            self.mk(line, ExprKind::Var(name))
+        };
         if self.eat_sym(".") {
             let field = self.name()?;
-            return Ok(self.mk(line, ExprKind::Field(name, field)));
+            e = self.mk(line, ExprKind::Field(Box::new(e), field));
         }
-        Ok(self.mk(line, ExprKind::Var(name)))
+        Ok(e)
     }
 
     fn name_or_result(&mut self) -> R<String> {
@@ -603,7 +615,7 @@ impl Parser {
 pub fn has_call(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Call(..) => true,
-        ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::ToFloat(a) | ExprKind::Zeros(a) | ExprKind::Index(_, a) => has_call(a),
+        ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::ToFloat(a) | ExprKind::Field(a, _) | ExprKind::Zeros(a) | ExprKind::Index(_, a) => has_call(a),
         ExprKind::Binary(_, a, b) => has_call(a) || has_call(b),
         ExprKind::ListLit(v) => v.iter().any(has_call),
         ExprKind::All { body, lo, hi, .. } => has_call(body) || has_call(lo) || has_call(hi),

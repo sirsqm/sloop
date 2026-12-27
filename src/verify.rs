@@ -7,6 +7,7 @@
 use crate::ast::*;
 use crate::check::Types;
 use crate::solver::Solver;
+use crate::spec::SpecTable;
 use crate::Error;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -80,6 +81,7 @@ fn float(v: f64) -> String {
 struct Verifier<'a> {
     structs: &'a [StructDef],
     types: &'a Types,
+    specs: &'a [SpecTable],
     solver: &'a mut Solver,
     prelude: &'a str,
     /// Off while assuming a callee's contract, which was checked in the callee.
@@ -94,7 +96,7 @@ struct Verifier<'a> {
     failed: HashSet<Key>,
 }
 
-pub fn verify(program: &Program, types: &Types, use_cache: bool) -> R<Report> {
+pub fn verify(program: &Program, types: &Types, specs: &[SpecTable], use_cache: bool) -> R<Report> {
     let map: HashMap<&str, &Function> = program.fns.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut solver = Solver::new(use_cache);
     let mut prelude = String::new();
@@ -102,11 +104,20 @@ pub fn verify(program: &Program, types: &Types, use_cache: bool) -> R<Report> {
         let fields: Vec<String> = s.fields.iter().map(|(n, t)| format!("({}.{n} {})", s.name, sort_of(*t, &program.structs))).collect();
         prelude.push_str(&format!("(declare-datatypes ((S_{0} 0)) (((mk-{0} {1}))))\n", s.name, fields.join(" ")));
     }
+    for t in specs {
+        // Outside its range a spec fn is unknown; contracts must prove they stay inside.
+        let mut body = format!("(spec-outside.{} n)", t.name);
+        for (k, v) in t.values.iter().enumerate().rev() {
+            body = format!("(ite (= n {}) {} {body})", num(t.lo + k as i64), num(*v));
+        }
+        prelude.push_str(&format!("(declare-fun spec-outside.{0} (Int) Int)\n(define-fun spec.{0} ((n Int)) Int {body})\n", t.name));
+    }
     let mut total = Report::default();
     for f in &program.fns {
         let mut v = Verifier {
             structs: &program.structs,
             types,
+            specs,
             solver: &mut solver,
             prelude: &prelude,
             check_wd: true,
@@ -182,7 +193,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn prove(&mut self, goal: &str) -> R<bool> {
+    fn query(&self, goal: &str) -> String {
         let mut q = self.prelude.to_string();
         q.push_str(&self.decls.join("\n"));
         for a in &self.assume {
@@ -191,7 +202,42 @@ impl<'a> Verifier<'a> {
             q.push(')');
         }
         q.push_str(&format!("\n(assert (not {goal}))\n(check-sat)\n"));
+        q
+    }
+
+    fn prove(&mut self, goal: &str) -> R<bool> {
+        let q = self.query(goal);
         self.solver.unsat(&q)
+    }
+
+    /// Values of the visible variables for which the goal is false. Inside loops
+    /// these describe a state the prover cannot exclude, reachable or not.
+    fn counterexample(&mut self, goal: &str) -> R<Option<String>> {
+        let mut names = Vec::new();
+        let mut terms = Vec::new();
+        for (name, v) in &self.env {
+            if name.starts_with('$') {
+                continue;
+            }
+            match v {
+                Val::Scalar(t, Type::I64 | Type::Bool) => {
+                    names.push(name.clone());
+                    terms.push(t.clone());
+                }
+                Val::List { len, .. } => {
+                    names.push(format!("len({name})"));
+                    terms.push(len.clone());
+                }
+                _ => {}
+            }
+        }
+        if terms.is_empty() {
+            return Ok(None);
+        }
+        let q = self.query(goal);
+        let Some(values) = self.solver.model(&q, &terms)? else { return Ok(None) };
+        let parts: Vec<String> = names.iter().zip(values).map(|(n, v)| format!("{n} = {v}")).collect();
+        Ok(Some(parts.join(", ")))
     }
 
     /// Obligation with a runtime check as fallback.
@@ -200,7 +246,11 @@ impl<'a> Verifier<'a> {
             self.report.proven.insert(key);
         } else {
             self.failed.insert(key);
-            self.report.unproven.push((line, what.to_string()));
+            let what = match self.counterexample(&goal)? {
+                Some(c) => format!("{what}; fails for {c}"),
+                None => what.to_string(),
+            };
+            self.report.unproven.push((line, what));
         }
         self.assume.push(goal);
         Ok(())
@@ -272,6 +322,32 @@ impl<'a> Verifier<'a> {
         Ok(true)
     }
 
+    /// The value of zero-initialized memory.
+    fn zero(&self, t: Type) -> String {
+        match t {
+            Type::I64 => "0".into(),
+            Type::F64 => float(0.0),
+            Type::Bool => "false".into(),
+            Type::Struct(i) => {
+                let s = &self.structs[i];
+                let parts: Vec<String> = s.fields.iter().map(|(_, t)| self.zero(*t)).collect();
+                format!("(mk-{} {})", s.name, parts.join(" "))
+            }
+            Type::List(_) | Type::Unit => unreachable!(),
+        }
+    }
+
+    /// `old` with one field replaced.
+    fn with_field(&self, i: usize, old: &str, field: &str, value: &str) -> String {
+        let def = &self.structs[i];
+        let parts: Vec<String> = def
+            .fields
+            .iter()
+            .map(|(f, _)| if f == field { value.to_string() } else { format!("({}.{f} {old})", def.name) })
+            .collect();
+        format!("(mk-{} {})", def.name, parts.join(" "))
+    }
+
     fn set_scalar(&mut self, name: &str, ty: Type, term: &str) {
         let sort = self.sort(ty);
         let n = self.define(name, &sort, term);
@@ -298,7 +374,7 @@ impl<'a> Verifier<'a> {
                         let goal = format!("(<= 0 {n} 1152921504606846975)");
                         self.oblige((value.id, Kind::Size), value.line, goal, "list size is valid")?;
                         let sort = self.sort(ty);
-                        let zero = if elem == Elem::F64 { float(0.0) } else { "0".into() };
+                        let zero = self.zero(elem.ty());
                         let data = self.define(name, &sort, &format!("((as const {sort}) {zero})"));
                         let len = self.define(name, "Int", &n);
                         self.env.insert(name.clone(), Val::List { data, len, elem });
@@ -316,22 +392,20 @@ impl<'a> Verifier<'a> {
             StmtKind::FieldAssign { name, field, value } => {
                 let v = self.expr(value, false)?;
                 let Val::Scalar(old, ty @ Type::Struct(i)) = self.env[name].clone() else { unreachable!() };
-                let def = &self.structs[i];
-                let parts: Vec<String> = def
-                    .fields
-                    .iter()
-                    .map(|(f, _)| if f == field { v.clone() } else { format!("({}.{f} {old})", def.name) })
-                    .collect();
-                let term = format!("(mk-{} {})", def.name, parts.join(" "));
+                let term = self.with_field(i, &old, field, &v);
                 self.set_scalar(name, ty, &term);
             }
-            StmtKind::IndexAssign { name, index, value } => {
+            StmtKind::IndexAssign { name, field, index, value } => {
                 let i = self.expr(index, false)?;
                 let v = self.expr(value, false)?;
                 let Val::List { data, len, elem } = self.env[name].clone() else { unreachable!() };
                 let goal = format!("(and (<= 0 {i}) (< {i} {len}))");
                 self.oblige((s.id, Kind::Bounds), s.line, goal, &format!("index into '{name}' is valid"))?;
                 let sort = self.sort(Type::List(elem));
+                let v = match (field, elem) {
+                    (Some(f), Elem::Struct(k)) => self.with_field(k, &format!("(select {data} {i})"), f, &v),
+                    _ => v,
+                };
                 let data = self.define(name, &sort, &format!("(store {data} {i} {v})"));
                 self.env.insert(name.clone(), Val::List { data, len, elem });
             }
@@ -510,8 +584,9 @@ impl<'a> Verifier<'a> {
                 format!("((_ to_fp 11 53) RNE (to_real {a}))")
             }
             ExprKind::Var(n) => self.env[n].scalar().to_string(),
-            ExprKind::Field(n, field) => {
-                let Val::Scalar(v, Type::Struct(i)) = self.env[n].clone() else { unreachable!() };
+            ExprKind::Field(base, field) => {
+                let Type::Struct(i) = self.types[&base.id] else { unreachable!() };
+                let v = self.expr(base, spec)?;
                 let term = format!("({}.{field} {v})", self.structs[i].name);
                 if spec {
                     term
@@ -626,6 +701,14 @@ impl<'a> Verifier<'a> {
                 Val::List { len, .. } => len.clone(),
                 Val::Scalar(..) => unreachable!(),
             },
+            ExprKind::Call(name, args) if self.specs.iter().any(|t| &t.name == name) => {
+                let specs = self.specs;
+                let t = specs.iter().find(|t| &t.name == name).unwrap();
+                let a = self.expr(&args[0], spec)?;
+                let (lo, hi) = (num(t.lo), num(t.lo + t.values.len() as i64 - 1));
+                self.must(e.line, format!("(<= {lo} {a} {hi})"), &format!("argument of '{name}' may leave its range"))?;
+                format!("(spec.{name} {a})")
+            }
             ExprKind::Call(name, args) => match self.types[&e.id] {
                 Type::Struct(i) if !self.fns.contains_key(name.as_str()) => {
                     let mut parts = Vec::new();

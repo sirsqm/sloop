@@ -52,6 +52,18 @@ impl Solver {
         if self.cache.contains(&k) {
             return Ok(true);
         }
+        let Some(answer) = self.ask(query, true)? else { return Ok(false) };
+        let proven = answer == ["unsat"];
+        if proven {
+            self.cache.insert(k.clone());
+            self.new.push(k);
+        }
+        Ok(proven)
+    }
+
+    /// Sends commands to Z3 and returns its lines, or None if it had to be killed.
+    /// Without `fresh` the previous query stays loaded.
+    fn ask(&mut self, query: &str, fresh: bool) -> Result<Option<Vec<String>>, Error> {
         let io = |e: std::io::Error| Error::new(0, format!("Z3: {e}"));
         if self.proc.is_none() {
             let mut child = Command::new(std::env::var("SLOOP_Z3").unwrap_or_else(|_| "z3".into()))
@@ -75,7 +87,8 @@ impl Solver {
         let (child, stdin, lines) = self.proc.as_mut().unwrap();
         // Time limit per obligation in milliseconds. A timeout only means "not proven".
         let limit: u64 = std::env::var("SLOOP_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(5000);
-        write!(stdin, "(reset)\n(set-option :timeout {limit})\n{query}(echo \"sloop-done\")\n").map_err(io)?;
+        let reset = if fresh { format!("(reset)\n(set-option :timeout {limit})\n") } else { String::new() };
+        write!(stdin, "{reset}{query}(echo \"sloop-done\")\n").map_err(io)?;
         stdin.flush().map_err(io)?;
         // Z3 does not always honor its own limit, so enforce one from outside.
         let deadline = Instant::now() + Duration::from_millis(limit + 1000);
@@ -88,7 +101,7 @@ impl Solver {
                     let _ = child.kill();
                     let _ = child.wait();
                     self.proc = None;
-                    return Ok(false);
+                    return Ok(None);
                 }
                 Err(_) => return Err(Error::new(0, "Z3 exited unexpectedly")),
             }
@@ -96,14 +109,31 @@ impl Solver {
         if answer.iter().any(|l| l.starts_with("(error")) {
             return Err(Error::new(0, format!("internal error in SMT query: {}", answer.join(" "))));
         }
-        let proven = answer == ["unsat"];
-        if proven {
-            self.cache.insert(k.clone());
-            self.new.push(k);
+        Ok(Some(answer))
+    }
+
+    /// If `query` is satisfiable, the values of `terms` in one solution.
+    pub fn model(&mut self, query: &str, terms: &[String]) -> Result<Option<Vec<String>>, Error> {
+        if self.ask(query, true)?.is_none_or(|a| a != ["sat"]) {
+            return Ok(None);
         }
-        Ok(proven)
+        let mut values = Vec::new();
+        for t in terms {
+            let Some(a) = self.ask(&format!("(get-value ({t}))\n"), false)? else { return Ok(None) };
+            // The answer has the form ((term value)).
+            let text = a.join(" ");
+            let Some(rest) = text.strip_prefix("((").and_then(|r| r.strip_suffix("))")) else { return Ok(None) };
+            let Some(v) = rest.strip_prefix(t.as_str()) else { return Ok(None) };
+            let v = v.trim();
+            values.push(match v.strip_prefix("(- ").and_then(|n| n.strip_suffix(')')) {
+                Some(n) => format!("-{n}"),
+                None => v.to_string(),
+            });
+        }
+        Ok(Some(values))
     }
 }
+
 
 impl Drop for Solver {
     fn drop(&mut self) {

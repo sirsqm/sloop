@@ -1,0 +1,15 @@
+# A list of structs, stored like a C array.
+struct Particle:
+    x: f64
+    v: f64
+
+fn step(ps: mut list[Particle], dt: f64):
+    for i in range(len(ps)):
+        ps[i].v -= ps[i].x * dt
+        ps[i].x += ps[i].v * dt
+
+fn main() uses io:
+    ps = [Particle(1.0, 0.0), Particle(2.0, 0.0)]
+    step(ps, 0.5)
+    for p in ps:
+        print(p.x)

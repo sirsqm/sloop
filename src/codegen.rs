@@ -3,6 +3,7 @@
 
 use crate::ast::*;
 use crate::check::Types;
+use crate::spec::SpecTable;
 use crate::verify::{Key, Kind};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -17,6 +18,7 @@ enum Slot {
 struct Gen<'a> {
     structs: &'a [StructDef],
     types: &'a Types,
+    specs: &'a [SpecTable],
     fns: &'a HashMap<&'a str, &'a Function>,
     proven: &'a HashSet<Key>,
     f: &'a Function,
@@ -28,11 +30,8 @@ struct Gen<'a> {
     heap: Vec<String>,
 }
 
-fn elem_ty(e: Elem) -> &'static str {
-    match e {
-        Elem::I64 => "i64",
-        Elem::F64 => "double",
-    }
+fn elem_ty(e: Elem, structs: &[StructDef]) -> String {
+    llty_of(e.ty(), structs)
 }
 
 fn llty_of(t: Type, structs: &[StructDef]) -> String {
@@ -51,7 +50,7 @@ fn float(v: f64) -> String {
     format!("0x{:016X}", v.to_bits())
 }
 
-pub fn emit(program: &Program, types: &Types, proven: &HashSet<Key>) -> String {
+pub fn emit(program: &Program, types: &Types, specs: &[SpecTable], proven: &HashSet<Key>) -> String {
     let fns = &program.fns;
     let map: HashMap<&str, &Function> = fns.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut strings = Vec::new();
@@ -60,6 +59,7 @@ pub fn emit(program: &Program, types: &Types, proven: &HashSet<Key>) -> String {
         let mut g = Gen {
             structs: &program.structs,
             types,
+            specs,
             fns: &map,
             proven,
             f,
@@ -99,6 +99,10 @@ pub fn emit(program: &Program, types: &Types, proven: &HashSet<Key>) -> String {
     for s in &program.structs {
         let fields: Vec<String> = s.fields.iter().map(|(_, t)| llty_of(*t, &program.structs)).collect();
         writeln!(m, "%s.{} = type {{ {} }}", s.name, fields.join(", ")).unwrap();
+    }
+    for t in specs {
+        let values: Vec<String> = t.values.iter().map(|v| format!("i64 {v}")).collect();
+        writeln!(m, "@spec.{} = private constant [{} x i64] [{}]", t.name, t.values.len(), values.join(", ")).unwrap();
     }
     for (i, s) in strings.iter().enumerate() {
         // encode messages byte by byte so quotes and non-ASCII are safe
@@ -265,7 +269,7 @@ impl<'a> Gen<'a> {
     }
 
     /// Address and element type of `name[idx]`.
-    fn element(&mut self, name: &str, idx: &str, id: usize, line: usize) -> (String, &'static str) {
+    fn element(&mut self, name: &str, idx: &str, id: usize, line: usize) -> (String, String) {
         let Slot::List { ptr, len, elem } = self.env[name].clone() else { unreachable!() };
         let inb = if self.is_proven(id, Kind::Bounds) {
             "inbounds "
@@ -275,7 +279,7 @@ impl<'a> Gen<'a> {
             self.guard(&ok, line, "index check");
             ""
         };
-        let ty = elem_ty(elem);
+        let ty = elem_ty(elem, self.structs);
         (self.val(format!("getelementptr {inb}{ty}, ptr {ptr}, i64 {idx}")), ty)
     }
 
@@ -298,7 +302,7 @@ impl<'a> Gen<'a> {
                         let vals: Vec<String> = items.iter().map(|i| self.expr(i)).collect();
                         let len = vals.len().to_string();
                         let ptr = self.new_list(name, &len, elem, value.line);
-                        let et = elem_ty(elem);
+                        let et = elem_ty(elem, self.structs);
                         for (i, v) in vals.iter().enumerate() {
                             let p = self.val(format!("getelementptr inbounds {et}, ptr {ptr}, i64 {i}"));
                             self.line(format!("store {et} {v}, ptr {p}"));
@@ -343,10 +347,16 @@ impl<'a> Gen<'a> {
                 let new = self.val(format!("insertvalue {st} {old}, {ft} {v}, {k}"));
                 self.line(format!("store {st} {new}, ptr {slot}"));
             }
-            StmtKind::IndexAssign { name, index, value } => {
+            StmtKind::IndexAssign { name, field, index, value } => {
                 let i = self.expr(index);
                 let v = self.expr(value);
-                let (p, ty) = self.element(name, &i, s.id, s.line);
+                let (mut p, mut ty) = self.element(name, &i, s.id, s.line);
+                if let Some(field) = field {
+                    let Slot::List { elem: Elem::Struct(n), .. } = self.env[name] else { unreachable!() };
+                    let k = self.structs[n].fields.iter().position(|(f, _)| f == field).unwrap();
+                    p = self.val(format!("getelementptr inbounds {ty}, ptr {p}, i64 0, i32 {k}"));
+                    ty = self.llty(self.structs[n].fields[k].1);
+                }
                 self.line(format!("store {ty} {v}, ptr {p}"));
             }
             StmtKind::If { cond, then, els } => {
@@ -438,7 +448,9 @@ impl<'a> Gen<'a> {
         // calloc(0) may return NULL, so allocate at least one element
         let empty = self.val(format!("icmp eq i64 {len}, 0"));
         let n = self.val(format!("select i1 {empty}, i64 1, i64 {len}"));
-        let ptr = self.val(format!("call ptr @calloc(i64 {n}, i64 8)"));
+        let ty = elem_ty(elem, self.structs);
+        let size = format!("ptrtoint (ptr getelementptr ({ty}, ptr null, i32 1) to i64)");
+        let ptr = self.val(format!("call ptr @calloc(i64 {n}, i64 {size})"));
         let ok = self.val(format!("icmp ne ptr {ptr}, null"));
         self.guard(&ok, line, "memory allocation");
         self.heap.push(ptr.clone());
@@ -461,7 +473,10 @@ impl<'a> Gen<'a> {
                 let a = self.expr(a);
                 self.val(format!("sitofp i64 {a} to double"))
             }
-            ExprKind::Field(n, field) => self.field(n, field),
+            ExprKind::Field(base, field) => {
+                let v = self.expr(base);
+                self.field(base, &v, field)
+            }
             ExprKind::Neg(a) => {
                 let a = self.expr(a);
                 if self.type_of(e) == Type::F64 {
@@ -542,11 +557,10 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn field(&mut self, name: &str, field: &str) -> String {
-        let Slot::Scalar(_, ty @ Type::Struct(i)) = self.env[name].clone() else { unreachable!() };
+    fn field(&mut self, base: &Expr, value: &str, field: &str) -> String {
+        let ty @ Type::Struct(i) = self.type_of(base) else { unreachable!() };
         let k = self.structs[i].fields.iter().position(|(f, _)| f == field).unwrap();
-        let v = self.load(name);
-        self.val(format!("extractvalue {} {v}, {k}", self.llty(ty)))
+        self.val(format!("extractvalue {} {value}, {k}", self.llty(ty)))
     }
 
     fn float_op(&mut self, op: BinOp, a: &str, b: &str) -> String {
@@ -677,7 +691,10 @@ impl<'a> Gen<'a> {
                 let a = self.spec_int(a);
                 self.val(format!("sitofp i128 {a} to double"))
             }
-            ExprKind::Field(n, field) => self.field(n, field),
+            ExprKind::Field(base, field) => {
+                let v = self.expr(base);
+                self.field(base, &v, field)
+            }
             ExprKind::Neg(a) => {
                 let a = self.spec(a);
                 self.val(format!("fneg double {a}"))
@@ -700,7 +717,6 @@ impl<'a> Gen<'a> {
                     _ => self.compare(*op, "i128", &a, &b),
                 }
             }
-            ExprKind::Call(..) => unreachable!(),
             ExprKind::All { body, var, lo, hi } => {
                 let lo = self.spec_int(lo);
                 let hi = self.spec_int(hi);
@@ -744,7 +760,7 @@ impl<'a> Gen<'a> {
         let ok = self.val(format!("icmp ult i128 {i}, {len}"));
         self.guard(&ok, line, "index check in contract");
         let t = self.val(format!("trunc i128 {i} to i64"));
-        let ty = elem_ty(elem);
+        let ty = elem_ty(elem, self.structs);
         let p = self.val(format!("getelementptr {ty}, ptr {ptr}, i64 {t}"));
         self.val(format!("load {ty}, ptr {p}"))
     }
@@ -768,8 +784,22 @@ impl<'a> Gen<'a> {
                 let v = self.spec_index(n, i, e.line);
                 self.val(format!("sext i64 {v} to i128"))
             }
-            ExprKind::Field(n, field) => {
-                let v = self.field(n, field);
+            ExprKind::Field(base, field) => {
+                let v = self.spec(base);
+                let v = self.field(base, &v, field);
+                self.val(format!("sext i64 {v} to i128"))
+            }
+            ExprKind::Call(name, args) => {
+                let specs = self.specs;
+                let t = specs.iter().find(|t| &t.name == name).unwrap();
+                let a = self.spec_int(&args[0]);
+                let n = t.values.len();
+                let k = self.checked("i128", "sub", &a, &t.lo.to_string(), e.line);
+                let ok = self.val(format!("icmp ult i128 {k}, {n}"));
+                self.guard(&ok, e.line, &format!("range check of {name}"));
+                let k = self.val(format!("trunc i128 {k} to i64"));
+                let p = self.val(format!("getelementptr [{n} x i64], ptr @spec.{name}, i64 0, i64 {k}"));
+                let v = self.val(format!("load i64, ptr {p}"));
                 self.val(format!("sext i64 {v} to i128"))
             }
             ExprKind::Binary(op, a, b) => {

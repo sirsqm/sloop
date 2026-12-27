@@ -23,6 +23,7 @@ struct Ctx<'a> {
     f: &'a Function,
     vars: HashMap<String, Var>,
     structs: &'a [StructDef],
+    specs: &'a [Function],
     types: &'a mut Types,
 }
 
@@ -37,6 +38,11 @@ pub fn check(program: &Program) -> R<Types> {
             return Err(Error::new(s.line, format!("'{}' is defined twice", s.name)));
         }
     }
+    for s in &program.specs {
+        if fns.iter().any(|f| f.name == s.name) || program.structs.iter().any(|d| d.name == s.name) {
+            return Err(Error::new(s.line, format!("'{}' is defined twice", s.name)));
+        }
+    }
     let mut map = HashMap::new();
     for f in fns {
         if map.insert(f.name.as_str(), f).is_some() {
@@ -44,7 +50,7 @@ pub fn check(program: &Program) -> R<Types> {
         }
     }
     for f in fns {
-        let mut cx = Ctx { fns: map.clone(), f, vars: HashMap::new(), structs: &program.structs, types: &mut types };
+        let mut cx = Ctx { fns: map.clone(), f, vars: HashMap::new(), structs: &program.structs, specs: &program.specs, types: &mut types };
         for p in &f.params {
             let v = Var { ty: p.ty, mutable: p.mutable, owned: false };
             if cx.vars.insert(p.name.clone(), v).is_some() {
@@ -97,6 +103,7 @@ impl<'a> Ctx<'a> {
                             (Some(Type::List(e)), _) => *e,
                             (_, Some(first)) => match self.expr(first, false)? {
                                 Type::F64 => Elem::F64,
+                                Type::Struct(i) => Elem::Struct(i),
                                 _ => Elem::I64,
                             },
                             _ => return Err(err("an empty list needs a type annotation".into())),
@@ -155,7 +162,7 @@ impl<'a> Ctx<'a> {
                 self.expect(value, t)?;
                 Ok(false)
             }
-            StmtKind::IndexAssign { name, index, value } => {
+            StmtKind::IndexAssign { name, field, index, value } => {
                 let v = self.lookup(name, s.line)?;
                 let Type::List(elem) = v.ty else {
                     return Err(err(format!("'{name}' is not a list")));
@@ -164,7 +171,11 @@ impl<'a> Ctx<'a> {
                     return Err(err(format!("'{name}' is not 'mut' and must not be modified")));
                 }
                 self.expect(index, Type::I64)?;
-                self.expect(value, elem.ty())?;
+                let target = match field {
+                    Some(f) => self.field(elem.ty(), f, s.line)?,
+                    None => elem.ty(),
+                };
+                self.expect(value, target)?;
                 Ok(false)
             }
             StmtKind::If { cond, then, els } => {
@@ -353,8 +364,8 @@ impl<'a> Ctx<'a> {
                 want(self, a, Type::I64)?;
                 Type::F64
             }
-            ExprKind::Field(n, f) => {
-                let t = self.lookup(n, e.line)?.ty;
+            ExprKind::Field(base, f) => {
+                let t = self.expr(base, spec)?;
                 self.field(t, f, e.line)?
             }
             ExprKind::Var(n) => {
@@ -414,6 +425,16 @@ impl<'a> Ctx<'a> {
                 if !matches!(self.lookup(n, e.line)?.ty, Type::List(_)) {
                     return Err(err("len only works on lists"));
                 }
+                Type::I64
+            }
+            ExprKind::Call(name, args) if self.specs.iter().any(|s| &s.name == name) => {
+                if !spec {
+                    return Err(err("a spec fn can only be used in contracts"));
+                }
+                if args.len() != 1 {
+                    return Err(err("a spec fn takes one argument"));
+                }
+                want(self, &args[0], Type::I64)?;
                 Type::I64
             }
             ExprKind::Call(..) => {
