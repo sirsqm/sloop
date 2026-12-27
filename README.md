@@ -1,9 +1,9 @@
 # Sloop
 
-Liest sich wie Python, kompiliert nativ über LLVM und prüft Verträge mit Z3.
-Gedacht für Code, den KI schreibt und Menschen prüfen.
+Reads like Python, compiles natively through LLVM and verifies contracts with Z3.
+Made for code that AI writes and humans review.
 
-> **Stand: 0.1, ein früher Prototyp.** Nicht für echte Anwendungen.
+> **Status: 0.1, an early prototype.** Not for real applications.
 
 ```python
 fn maximum(xs: list[i64]) -> i64:
@@ -17,27 +17,27 @@ fn maximum(xs: list[i64]) -> i64:
     return best
 ```
 
-## Die Idee: Beweise machen den Code schneller
+## The idea: proofs make code faster
 
-Jeder Index, jede Rechnung und jeder Vertrag ist eine Pflicht.
+Every index, every arithmetic operation and every contract is an obligation.
 
-- **Bewiesen:** keine Prüfung zur Laufzeit, LLVM darf stärker optimieren.
-- **Nicht bewiesen:** Warnung und Laufzeitprüfung. Mit `--strict` ein Fehler.
+- **Proven:** no runtime check, and LLVM may optimize harder.
+- **Not proven:** a warning and a runtime check. With `--strict` it is an error.
 
-Messung mit `sh bench/run.sh` (Summe über 4096 Zahlen, 200 000-mal, Intel Xeon 2,1 GHz, Clang 18, `-O3 -march=native`):
+Measured with `sh bench/run.sh` (sum over 4096 numbers, 200,000 times, Intel Xeon 2.1 GHz, Clang 18, `-O3 -march=native`):
 
-| Variante | Zeit |
+| Variant | Time |
 |---|---|
-| C ohne Prüfungen | 0,05 s |
-| Sloop, bewiesen | 0,05 s |
-| Sloop, alles zur Laufzeit geprüft (`--no-verify`) | 0,93 s |
+| C without checks | 0.05 s |
+| Sloop, proven | 0.05 s |
+| Sloop, everything checked at runtime (`--no-verify`) | 0.93 s |
 
-Das ist **ein** kleiner Benchmark, der die Vektorisierung in den Vordergrund stellt.
-Er sagt nicht, dass Sloop allgemein so schnell wie C ist. Ein Vergleich mit Rust fehlt noch.
+This is **one** small benchmark that puts vectorization in the spotlight.
+It does not show that Sloop is as fast as C in general. A comparison with Rust is still missing.
 
-## Loslegen
+## Getting started
 
-Benötigt: Rust, `clang` und `z3` (Ubuntu: `apt install clang z3`). Getestet nur unter Linux.
+Requires Rust, `clang` and `z3` (Ubuntu: `apt install clang z3`). Only tested on Linux.
 
 ```sh
 cargo build --release
@@ -47,43 +47,43 @@ target/release/sloop check examples/maximum.sloop --strict --json
 cargo test --release
 ```
 
-## Sprache
+## Language
 
 | | |
 |---|---|
-| Typen | `i64`, `bool`, `list[i64]`, `mut list[i64]` |
-| Listen anlegen | `xs = [1, 2, 3]`, `xs = zeros(n)` (nur direkt im Funktionsrumpf) |
-| Ablauf | `if` / `elif` / `else`, `while`, `for i in range(a, b)`, `return` |
-| Rechnen | `+ - * // %` (abrunden wie in Python), Vergleiche auch verkettet |
-| Verträge | `requires`, `ensures`, `invariant`, `assert`, `result`, `all(... for i in range(...))` |
-| Effekte | `uses io` ist nötig für `print`, auch indirekt |
+| Types | `i64`, `bool`, `list[i64]`, `mut list[i64]` |
+| Creating lists | `xs = [1, 2, 3]`, `xs = zeros(n)` (only directly in the function body) |
+| Control flow | `if` / `elif` / `else`, `while`, `for i in range(a, b)`, `return` |
+| Arithmetic | `+ - * // %` (floor division as in Python), comparisons may be chained |
+| Contracts | `requires`, `ensures`, `invariant`, `assert`, `result`, `all(... for i in range(...))` |
+| Effects | `uses io` is required for `print`, also indirectly |
 
-In Verträgen wird mit unbegrenzten ganzen Zahlen gerechnet, im Code mit `i64`.
+Contracts use unbounded integers, code uses `i64`.
 
-## Aufbau
+## Architecture
 
-`lexer.rs` → `parser.rs` → `check.rs` (Typen, Effekte) → `verify.rs` (Z3) → `codegen.rs` (LLVM IR) → `clang`
+`lexer.rs` → `parser.rs` → `check.rs` (types, effects) → `verify.rs` (Z3) → `codegen.rs` (LLVM IR) → `clang`
 
-## Grenzen
+## Limitations
 
-- Keine Kommazahlen, Texte, Structs, Module oder Importe. Listen können nicht zurückgegeben werden.
-- Kein `for x in xs`, kein explizites SIMD, keine Parallelität, kein `refines`.
-- Capabilities gibt es noch nicht, der einzige Effekt ist `io`.
-- Schwierige Verträge kann Z3 oft nicht beweisen (Zeitlimit 5 s pro Pflicht).
-- Jede Pflicht startet Z3 neu und nichts wird zwischengespeichert: große Programme kompilieren langsam.
-- Es wird nicht bewiesen, dass Funktionen enden. `ensures` gilt nur, wenn sie zurückkehren.
-- Zu tiefe Rekursion stürzt ab.
-- Der Compiler selbst ist nicht formal verifiziert. Ein Fehler in ihm kann eine nötige Prüfung entfernen.
-- Wer Sloop-Funktionen aus C aufruft, muss `requires` selbst einhalten und darf veränderbare
-  Listen nicht überlappend übergeben. Sonst ist das Verhalten undefiniert.
+- No floating point, strings, structs, modules or imports. Lists cannot be returned.
+- No `for x in xs`, no explicit SIMD, no parallelism, no `refines`.
+- No capabilities yet; the only effect is `io`.
+- Z3 often cannot prove hard contracts (time limit 5 s per obligation).
+- Every obligation starts a new Z3 process and nothing is cached: large programs compile slowly.
+- Termination is not proven. `ensures` only holds if a function returns.
+- Very deep recursion crashes.
+- The compiler itself is not formally verified. A bug in it could remove a needed check.
+- If you call Sloop functions from C, you must satisfy `requires` yourself and must not pass
+  overlapping mutable lists. Otherwise the behavior is undefined.
 
-## Als Nächstes
+## Next
 
-1. Z3 nur einmal starten und Ergebnisse zwischenspeichern
-2. `for x in xs`, `f64`, Structs
-3. Weitere Benchmarks, auch gegen Rust
-4. `spec fn` / `refines`: einfache Referenz prüft schnelle Version
+1. Start Z3 only once and cache results
+2. `for x in xs`, `f64`, structs
+3. More benchmarks, also against Rust
+4. `spec fn` / `refines`: a simple reference verifies the fast version
 
-## Lizenz
+## License
 
 MIT

@@ -1,5 +1,5 @@
-//! Syntaxbaum. Jeder Ausdruck und jede Anweisung hat eine eindeutige `id`,
-//! über die Prüfer und Codegenerator dieselbe Stelle wiederfinden.
+//! Syntax tree. Every expression and statement has a unique `id`,
+//! which the verifier and code generator use to refer to the same place.
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Type {
@@ -57,7 +57,7 @@ pub enum ExprKind {
     Call(String, Vec<Expr>),
     ListLit(Vec<Expr>),
     Zeros(Box<Expr>),
-    /// `all(body for var in range(lo, hi))`, nur in Verträgen.
+    /// `all(body for var in range(lo, hi))`, only in contracts.
     All {
         body: Box<Expr>,
         var: String,

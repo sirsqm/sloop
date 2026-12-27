@@ -1,4 +1,4 @@
-# Der Vertrag sagt, was "Maximum" bedeutet. Der Mensch prüft nur diese Zeilen.
+# The contract says what "maximum" means. A human only reviews these lines.
 fn maximum(xs: list[i64]) -> i64:
     requires len(xs) > 0
     ensures all(xs[k] <= result for k in range(len(xs)))

@@ -1,8 +1,8 @@
-//! Symbolische Ausführung: jede Pflicht (Index, Überlauf, Vertrag, ...) wird als
-//! SMT-Anfrage an Z3 gestellt. Bewiesene Pflichten brauchen keine Laufzeitprüfung.
+//! Symbolic execution: every obligation (index, overflow, contract, ...) is sent
+//! to Z3 as an SMT query. Proven obligations need no runtime check.
 //!
-//! Regel für die Korrektheit: Nach jeder Pflicht darf die Aussage angenommen
-//! werden, weil sie entweder bewiesen ist oder zur Laufzeit geprüft wird.
+//! Soundness rule: after each obligation the statement may be assumed, because it
+//! is either proven or checked at runtime.
 
 use crate::ast::*;
 use crate::Error;
@@ -28,7 +28,7 @@ pub type Key = (usize, Kind);
 #[derive(Default)]
 pub struct Report {
     pub proven: HashSet<Key>,
-    /// Nicht bewiesen: (Zeile, Beschreibung). Dort bleibt eine Laufzeitprüfung.
+    /// Not proven: (line, description). A runtime check stays there.
     pub unproven: Vec<(usize, String)>,
 }
 
@@ -42,7 +42,7 @@ impl Val {
     fn scalar(&self) -> &str {
         match self {
             Val::Scalar(s) => s,
-            Val::List { .. } => unreachable!("vom Typprüfer ausgeschlossen"),
+            Val::List { .. } => unreachable!("ruled out by the type checker"),
         }
     }
 }
@@ -104,7 +104,7 @@ fn z3(query: &str) -> R<bool> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| Error::new(0, format!("Z3 konnte nicht gestartet werden ({e}). Installiere z3 oder nutze --no-verify.")))?;
+        .map_err(|e| Error::new(0, format!("could not start Z3 ({e}). Install z3 or use --no-verify.")))?;
     child
         .stdin
         .take()
@@ -114,9 +114,9 @@ fn z3(query: &str) -> R<bool> {
     let out = child.wait_with_output().map_err(|e| Error::new(0, format!("Z3: {e}")))?;
     let text = String::from_utf8_lossy(&out.stdout);
     if text.contains("(error") {
-        return Err(Error::new(0, format!("interner Fehler in der SMT-Anfrage: {text}")));
+        return Err(Error::new(0, format!("internal error in SMT query: {text}")));
     }
-    // Nur ein klares "unsat" zählt als Beweis. "unknown" und Timeout nicht.
+    // Only a clear "unsat" counts as a proof. "unknown" and timeouts do not.
     Ok(text.lines().next() == Some("unsat"))
 }
 
@@ -162,7 +162,7 @@ impl<'a> Verifier<'a> {
         z3(&q)
     }
 
-    /// Pflicht mit Laufzeitprüfung als Rückfall.
+    /// Obligation with a runtime check as fallback.
     fn oblige(&mut self, key: Key, line: usize, goal: String, what: &str) -> R<()> {
         if self.prove(&goal)? {
             self.report.proven.insert(key);
@@ -174,16 +174,16 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
-    /// Pflicht ohne Rückfall: Verträge müssen selbst wohldefiniert sein.
+    /// Obligation without fallback: contracts themselves must be well-defined.
     fn must(&mut self, line: usize, goal: String, what: &str) -> R<()> {
         if !self.prove(&goal)? {
-            return Err(Error::new(line, format!("Vertrag ist nicht wohldefiniert: {what}")));
+            return Err(Error::new(line, format!("contract is not well-defined: {what}")));
         }
         self.assume.push(goal);
         Ok(())
     }
 
-    /// Führt `f` unter der Bedingung `cond` aus; dabei gelernte Fakten gelten nur dort.
+    /// Runs `f` under `cond`; facts learned there only hold under that condition.
     fn under<T>(&mut self, cond: &str, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let base = self.assume.len();
         self.assume.push(cond.to_string());
@@ -222,13 +222,13 @@ impl<'a> Verifier<'a> {
         }
         for (k, e) in f.ensures.iter().enumerate() {
             let goal = self.expr(e, true)?;
-            self.oblige((site, Kind::Ensures(k)), line, goal, &format!("ensures aus Zeile {}", e.line))?;
+            self.oblige((site, Kind::Ensures(k)), line, goal, &format!("ensures from line {}", e.line))?;
         }
         self.env.remove("result");
         Ok(())
     }
 
-    /// Liefert true, wenn die Ausführung hinter dem Block weiterlaufen kann.
+    /// Returns true if execution can continue past the block.
     fn block(&mut self, stmts: &[Stmt]) -> R<bool> {
         let outer: Vec<String> = self.env.keys().cloned().collect();
         for s in stmts {
@@ -262,7 +262,7 @@ impl<'a> Verifier<'a> {
                 ExprKind::Zeros(n) => {
                     let n = self.expr(n, false)?;
                     let goal = format!("(<= 0 {n} 1152921504606846975)");
-                    self.oblige((value.id, Kind::Size), value.line, goal, "Listengröße ist gültig")?;
+                    self.oblige((value.id, Kind::Size), value.line, goal, "list size is valid")?;
                     let data = self.define(name, "(Array Int Int)", "((as const (Array Int Int)) 0)");
                     let len = self.define(name, "Int", &n);
                     self.env.insert(name.clone(), Val::List { data, len });
@@ -278,7 +278,7 @@ impl<'a> Verifier<'a> {
                 let v = self.expr(value, false)?;
                 let Val::List { data, len } = self.env[name].clone() else { unreachable!() };
                 let goal = format!("(and (<= 0 {i}) (< {i} {len}))");
-                self.oblige((s.id, Kind::Bounds), s.line, goal, &format!("Index in '{name}' ist gültig"))?;
+                self.oblige((s.id, Kind::Bounds), s.line, goal, &format!("index into '{name}' is valid"))?;
                 let data = self.define(name, "(Array Int Int)", &format!("(store {data} {i} {v})"));
                 self.env.insert(name.clone(), Val::List { data, len });
             }
@@ -382,7 +382,7 @@ impl<'a> Verifier<'a> {
             let Some(b) = else_env.get(&name) else { continue };
             match (&a, b) {
                 (Val::Scalar(a), Val::Scalar(b)) if a != b => {
-                    // Sorte aus der Deklaration der ersten Version ablesen.
+                    // read the sort from the declaration of the first version
                     let sort = if self.decls.contains(&format!("(declare-const {a} Bool)")) { "Bool" } else { "Int" };
                     let n = self.define(&name, sort, &format!("(ite {cond} {a} {b})"));
                     self.env.insert(name, Val::Scalar(n));
@@ -396,7 +396,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Alles, was der Schleifenrumpf ändern kann, wird unbekannt.
+    /// Everything the loop body can change becomes unknown.
     fn havoc(&mut self, body: &[Stmt]) {
         let mut names = HashSet::new();
         changed(body, self.fns, &mut names);
@@ -411,7 +411,7 @@ impl<'a> Verifier<'a> {
                     let data = self.constant(&n, "(Array Int Int)");
                     self.env.insert(n, Val::List { data, len });
                 }
-                None => {} // erst im Rumpf angelegt
+                None => {} // created inside the body
             }
         }
     }
@@ -420,9 +420,9 @@ impl<'a> Verifier<'a> {
         for (k, inv) in invariants.iter().enumerate() {
             let goal = self.expr(inv, true)?;
             let (kind, what) = if entry {
-                (Kind::InvEntry(k), "invariant gilt vor der Schleife")
+                (Kind::InvEntry(k), "invariant holds before the loop")
             } else {
-                (Kind::InvKeep(k), "invariant bleibt erhalten")
+                (Kind::InvKeep(k), "invariant is preserved")
             };
             self.oblige((s.id, kind), inv.line, goal, what)?;
         }
@@ -439,12 +439,12 @@ impl<'a> Verifier<'a> {
 
     fn overflow(&mut self, e: &Expr, term: String) -> R<String> {
         let n = self.define("t", "Int", &term);
-        self.oblige((e.id, Kind::Overflow), e.line, in_i64(&n), "kein Überlauf")?;
+        self.oblige((e.id, Kind::Overflow), e.line, in_i64(&n), "no overflow")?;
         Ok(n)
     }
 
-    /// Übersetzt einen Ausdruck in einen SMT-Term. In Verträgen (`spec`) wird
-    /// mit unbegrenzten ganzen Zahlen gerechnet.
+    /// Translates an expression into an SMT term. Contracts (`spec`) use
+    /// unbounded integers.
     fn expr(&mut self, e: &Expr, spec: bool) -> R<String> {
         Ok(match &e.kind {
             ExprKind::Int(v) => num(*v),
@@ -483,11 +483,11 @@ impl<'a> Verifier<'a> {
                     Div | Mod => {
                         let goal = format!("(not (= {b} 0))");
                         if spec {
-                            self.must(e.line, goal, "Division durch null möglich")?;
+                            self.must(e.line, goal, "possible division by zero")?;
                         } else {
-                            self.oblige((e.id, Kind::DivZero), e.line, goal, "Teiler ist nicht null")?;
+                            self.oblige((e.id, Kind::DivZero), e.line, goal, "divisor is not zero")?;
                         }
-                        // Abrunden wie in Python; SMT-LIB rundet für positive Teiler so.
+                        // floor division as in Python; SMT-LIB does this for positive divisors
                         let q = format!("(ite (> {b} 0) (div {a} {b}) (div (- {a}) (- {b})))");
                         let t = if *op == Div { q } else { format!("(- {a} (* {b} {q}))") };
                         if spec {
@@ -512,10 +512,10 @@ impl<'a> Verifier<'a> {
                 let Val::List { data, len } = self.env[n].clone() else { unreachable!() };
                 let goal = format!("(and (<= 0 {i}) (< {i} {len}))");
                 if spec {
-                    self.must(e.line, goal, &format!("Index in '{n}' kann ungültig sein"))?;
+                    self.must(e.line, goal, &format!("index into '{n}' may be out of bounds"))?;
                     format!("(select {data} {i})")
                 } else {
-                    self.oblige((e.id, Kind::Bounds), e.line, goal, &format!("Index in '{n}' ist gültig"))?;
+                    self.oblige((e.id, Kind::Bounds), e.line, goal, &format!("index into '{n}' is valid"))?;
                     let v = self.define("x", "Int", &format!("(select {data} {i})"));
                     self.assume.push(in_i64(&v));
                     v
@@ -532,7 +532,7 @@ impl<'a> Verifier<'a> {
                 self.fresh += 1;
                 let q = format!("{var}!q{}", self.fresh);
                 let range = format!("(and (<= {lo} {q}) (< {q} {hi}))");
-                // Wohldefiniertheit für ein beliebiges q prüfen.
+                // check well-definedness for an arbitrary q
                 let (n_decls, n_assume) = (self.decls.len(), self.assume.len());
                 self.decls.push(format!("(declare-const {q} Int)"));
                 self.assume.push(range.clone());
@@ -559,9 +559,9 @@ impl<'a> Verifier<'a> {
         }
         let caller = std::mem::replace(&mut self.env, inner);
         for (k, r) in callee.requires.iter().enumerate() {
-            // Wohldefiniertheit wird bei der aufgerufenen Funktion selbst geprüft.
+            // well-definedness is checked in the callee itself
             let goal = self.spec_term(r)?;
-            self.oblige((e.id, Kind::Requires(k)), e.line, goal, &format!("requires von '{name}' (Zeile {})", r.line))?;
+            self.oblige((e.id, Kind::Requires(k)), e.line, goal, &format!("requires of '{name}' (line {})", r.line))?;
         }
         let mut inner = std::mem::replace(&mut self.env, caller);
         for (a, p) in args.iter().zip(&callee.params) {
@@ -589,7 +589,7 @@ impl<'a> Verifier<'a> {
         Ok(result)
     }
 
-    /// Term eines fremden Vertrags, ohne dessen Wohldefiniertheit erneut zu prüfen.
+    /// Term of a callee contract, without rechecking its well-definedness.
     fn spec_term(&mut self, e: &Expr) -> R<String> {
         Ok(match &e.kind {
             ExprKind::Index(n, i) => {
@@ -645,7 +645,7 @@ fn is_bool(e: &Expr, _env: &Env, fns: &HashMap<&str, &Function>, decls: &[String
     }
 }
 
-/// Namen, deren Wert sich in diesen Anweisungen ändern kann.
+/// Names whose value may change in these statements.
 fn changed(stmts: &[Stmt], fns: &HashMap<&str, &Function>, out: &mut HashSet<String>) {
     fn calls(e: &Expr, fns: &HashMap<&str, &Function>, out: &mut HashSet<String>) {
         if let ExprKind::Call(n, args) = &e.kind {

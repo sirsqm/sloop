@@ -21,16 +21,16 @@ impl Error {
 
 const USAGE: &str = "Sloop 0.1
 
-  sloop check <datei.sloop>              Typen, Effekte und Verträge prüfen
-  sloop run   <datei.sloop>              kompilieren und ausführen
-  sloop build <datei.sloop> [-o <ziel>]  nativ kompilieren (ziel.o = nur Objektdatei)
+  sloop check <file.sloop>              check types, effects and contracts
+  sloop run   <file.sloop>              compile and run
+  sloop build <file.sloop> [-o <out>]   compile natively (out.o = object file only)
 
-Optionen:
-  --release     volle Optimierung (-O3 -march=native)
-  --strict      Fehler, wenn etwas nicht bewiesen werden kann
-  --no-verify   nicht beweisen, alles zur Laufzeit prüfen
-  --emit-llvm   LLVM IR ausgeben
-  --json        Meldungen als JSON (für KI-Werkzeuge)";
+Options:
+  --release     full optimization (-O3 -march=native)
+  --strict      error if something cannot be proven
+  --no-verify   do not prove, check everything at runtime
+  --emit-llvm   print LLVM IR
+  --json        messages as JSON (for AI tools)";
 
 #[derive(Default)]
 struct Opts {
@@ -70,7 +70,7 @@ fn say(o: &Opts, level: &str, file: &str, line: usize, msg: &str) {
 }
 
 fn compile(path: &str, o: &Opts) -> Result<String, ()> {
-    let fail = |e: Error| say(o, "Fehler", path, e.line, &e.msg);
+    let fail = |e: Error| say(o, "error", path, e.line, &e.msg);
     let src = std::fs::read_to_string(path).map_err(|e| fail(Error::new(0, e.to_string())))?;
     let toks = lexer::lex(&src).map_err(|(l, m)| fail(Error::new(l, m)))?;
     let fns = parser::Parser::new(toks).program().map_err(fail)?;
@@ -81,12 +81,12 @@ fn compile(path: &str, o: &Opts) -> Result<String, ()> {
         verify::verify(&fns).map_err(fail)?
     };
     if !o.no_verify {
-        let level = if o.strict { "Fehler" } else { "Warnung" };
+        let level = if o.strict { "error" } else { "warning" };
         for (line, what) in &report.unproven {
-            let tail = if o.strict { "" } else { " (wird zur Laufzeit geprüft)" };
-            say(o, level, path, *line, &format!("nicht bewiesen: {what}{tail}"));
+            let tail = if o.strict { "" } else { " (checked at runtime)" };
+            say(o, level, path, *line, &format!("not proven: {what}{tail}"));
         }
-        eprintln!("sloop: {} bewiesen, {} nicht bewiesen", report.proven.len(), report.unproven.len());
+        eprintln!("sloop: {} proven, {} not proven", report.proven.len(), report.unproven.len());
         if o.strict && !report.unproven.is_empty() {
             return Err(());
         }
@@ -114,8 +114,8 @@ fn clang(ir: &str, out: &Path, o: &Opts) -> Result<(), ()> {
     let _ = std::fs::remove_file(&ll);
     match status {
         Ok(s) if s.success() => Ok(()),
-        Ok(_) => Err(eprintln!("sloop: clang ist fehlgeschlagen")),
-        Err(e) => Err(eprintln!("sloop: clang konnte nicht gestartet werden: {e}")),
+        Ok(_) => Err(eprintln!("sloop: clang failed")),
+        Err(e) => Err(eprintln!("sloop: could not start clang: {e}")),
     }
 }
 
@@ -152,14 +152,14 @@ fn run() -> Result<u8, ()> {
         "build" => {
             let out = o.out.clone().unwrap_or_else(|| PathBuf::from(file).with_extension(""));
             if out == Path::new(file) {
-                eprintln!("sloop: Ziel wäre die Quelldatei, nutze -o");
+                eprintln!("sloop: output would overwrite the source file, use -o");
                 return Err(());
             }
             clang(&ir, &out, &o)?;
             Ok(0)
         }
         _ => {
-            // Eigenes, neu angelegtes Verzeichnis, damit niemand die Datei unterschieben kann.
+            // a fresh private directory, so nobody can plant the file
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());

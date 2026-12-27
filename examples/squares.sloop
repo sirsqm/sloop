@@ -1,5 +1,5 @@
-# 'mut' erlaubt Veränderung. Die Liste wird ohne Kopie übergeben.
-fn quadrate(out: mut list[i64]):
+# 'mut' allows modification. The list is passed without a copy.
+fn squares(out: mut list[i64]):
     requires len(out) <= 1000
     ensures all(out[k] == k * k for k in range(len(out)))
     for i in range(len(out)):
@@ -8,7 +8,7 @@ fn quadrate(out: mut list[i64]):
 
 fn main() uses io:
     q = zeros(10)
-    quadrate(q)
+    squares(q)
     print(q[9])
     print(-7 // 2)
     print(-7 % 2)

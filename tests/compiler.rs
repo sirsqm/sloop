@@ -1,4 +1,4 @@
-//! Wichtigster Teil sind die Gegentests: falscher Code darf nie als bewiesen gelten.
+//! The most important part are the negative tests: wrong code must never count as proven.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -18,10 +18,10 @@ fn main_with(body: &str) -> String {
     format!("fn main() uses io:\n{}", body.lines().map(|l| format!("    {l}\n")).collect::<String>())
 }
 
-/// Darf nicht bewiesen werden und muss zur Laufzeit abbrechen.
+/// Must not be proven and must abort at runtime.
 fn traps(name: &str, src: &str) {
     let strict = sloop(name, src, &["check", "--strict"]);
-    assert!(!strict.status.success(), "{name}: fälschlich bewiesen");
+    assert!(!strict.status.success(), "{name}: wrongly proven");
     for extra in [&[][..], &["--release"][..], &["--no-verify"][..]] {
         let mut args = vec!["run"];
         args.extend_from_slice(extra);
@@ -43,13 +43,13 @@ fn prints(name: &str, src: &str, expected: &str) {
 fn rejects(name: &str, src: &str, needle: &str) {
     let out = sloop(name, src, &["check"]);
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{name}: wurde akzeptiert");
+    assert!(!out.status.success(), "{name}: was accepted");
     assert!(err.contains(needle), "{name}: {err}");
 }
 
 #[test]
 fn examples() {
-    for (file, out) in [("summe", "10\n"), ("maximum", "9\n"), ("fuellen", "81\n-4\n1\n")] {
+    for (file, out) in [("sum", "10\n"), ("maximum", "9\n"), ("squares", "81\n-4\n1\n")] {
         let src = std::fs::read_to_string(format!("examples/{file}.sloop")).unwrap();
         prints(file, &src, out);
     }
@@ -80,7 +80,7 @@ fn wrong_contracts() {
     traps("all", "fn f(xs: list[i64]):\n    ensures all(xs[k] > 0 for k in range(len(xs)))\n    return\nfn main() uses io:\n    a = [1, 0]\n    f(a)\n");
 }
 
-/// Stellen, an denen ein Prüfer leicht altes Wissen behält.
+/// Places where a verifier easily keeps stale knowledge.
 #[test]
 fn stale_knowledge() {
     traps("after_loop", &main_with("x = 0\nfor i in range(3):\n    x += 1\nassert x == 0"));
@@ -98,7 +98,7 @@ fn stale_knowledge() {
 fn proofs_that_must_work() {
     prints(
         "branches",
-        "fn betrag(a: i64) -> i64:\n    requires a > -1000\n    ensures result >= 0\n    if a < 0:\n        return -a\n    else:\n        return a\nfn main() uses io:\n    print(betrag(-3))\n",
+        "fn abs_value(a: i64) -> i64:\n    requires a > -1000\n    ensures result >= 0\n    if a < 0:\n        return -a\n    else:\n        return a\nfn main() uses io:\n    print(abs_value(-3))\n",
         "3\n",
     );
     prints(
@@ -112,9 +112,9 @@ fn proofs_that_must_work() {
 fn static_errors() {
     rejects("effect", "fn f():\n    print(1)\n", "uses io");
     rejects("effect_call", "fn g() uses io:\n    print(1)\nfn f():\n    g()\n", "uses io");
-    rejects("immutable", "fn f(xs: list[i64]):\n    xs[0] = 1\n", "nicht 'mut'");
-    rejects("alias", "fn f(a: mut list[i64], b: list[i64]):\n    return\nfn g(x: mut list[i64]):\n    f(x, x)\n", "zweites Mal");
-    rejects("types", "fn f() -> i64:\n    return True\n", "erwartet");
-    rejects("missing_return", "fn f(a: i64) -> i64:\n    if a > 0:\n        return 1\n", "nicht auf jedem Weg");
-    rejects("bad_spec", "fn f(xs: list[i64]):\n    requires xs[0] > 0\n    return\n", "wohldefiniert");
+    rejects("immutable", "fn f(xs: list[i64]):\n    xs[0] = 1\n", "not 'mut'");
+    rejects("alias", "fn f(a: mut list[i64], b: list[i64]):\n    return\nfn g(x: mut list[i64]):\n    f(x, x)\n", "a second time");
+    rejects("types", "fn f() -> i64:\n    return True\n", "expected");
+    rejects("missing_return", "fn f(a: i64) -> i64:\n    if a > 0:\n        return 1\n", "on every path");
+    rejects("bad_spec", "fn f(xs: list[i64]):\n    requires xs[0] > 0\n    return\n", "well-defined");
 }

@@ -1,5 +1,5 @@
-# Vollständig bewiesen: kein Überlauf, jeder Index gültig.
-fn summe(xs: list[i64]) -> i64:
+# Fully proven: no overflow, every index valid.
+fn sum(xs: list[i64]) -> i64:
     requires len(xs) <= 1000000
     requires all(-1000000 <= xs[i] <= 1000000 for i in range(len(xs)))
     ensures -1000000 * len(xs) <= result <= 1000000 * len(xs)
@@ -11,4 +11,4 @@ fn summe(xs: list[i64]) -> i64:
 
 fn main() uses io:
     xs = [1, 2, 3, 4]
-    print(summe(xs))
+    print(sum(xs))

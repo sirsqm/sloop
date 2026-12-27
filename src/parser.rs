@@ -1,4 +1,4 @@
-//! Rekursiver Abstieg von Token zum Syntaxbaum.
+//! Recursive descent from tokens to the syntax tree.
 
 use crate::ast::*;
 use crate::lexer::Tok;
@@ -68,21 +68,21 @@ impl Parser {
         if self.eat_sym(s) {
             Ok(())
         } else {
-            self.err(format!("'{s}' erwartet"))
+            self.err(format!("expected '{s}'"))
         }
     }
     fn kw(&mut self, k: &str) -> R<()> {
         if self.eat_kw(k) {
             Ok(())
         } else {
-            self.err(format!("'{k}' erwartet"))
+            self.err(format!("expected '{k}'"))
         }
     }
     fn newline(&mut self) -> R<()> {
         if self.bump() == Tok::Newline {
             Ok(())
         } else {
-            self.err("Zeilenende erwartet")
+            self.err("expected end of line")
         }
     }
     fn name(&mut self) -> R<String> {
@@ -91,7 +91,7 @@ impl Parser {
                 self.bump();
                 Ok(s)
             }
-            _ => self.err("Name erwartet"),
+            _ => self.err("expected a name"),
         }
     }
 
@@ -110,12 +110,12 @@ impl Parser {
             Tok::Ident(s) if s == "list" => {
                 self.sym("[")?;
                 if self.ty()? != Type::I64 {
-                    return self.err("bisher gibt es nur list[i64]");
+                    return self.err("only list[i64] exists so far");
                 }
                 self.sym("]")?;
                 Ok(Type::List)
             }
-            _ => self.err("Typ erwartet (i64, bool, list[i64])"),
+            _ => self.err("expected a type (i64, bool, list[i64])"),
         }
     }
 
@@ -131,7 +131,7 @@ impl Parser {
             let mutable = self.eat_kw("mut");
             let ty = self.ty()?;
             if mutable && ty != Type::List {
-                return self.err("'mut' gibt es nur für Listen");
+                return self.err("'mut' is only allowed for lists");
             }
             params.push(Param { name: pname, ty, mutable });
             if !self.eat_sym(",") {
@@ -149,7 +149,7 @@ impl Parser {
         self.sym(":")?;
         self.newline()?;
         if self.bump() != Tok::Indent {
-            return self.err("eingerückter Block erwartet");
+            return self.err("expected an indented block");
         }
         let (mut requires, mut ensures) = (Vec::new(), Vec::new());
         loop {
@@ -180,7 +180,7 @@ impl Parser {
         self.sym(":")?;
         self.newline()?;
         if self.bump() != Tok::Indent {
-            return self.err("eingerückter Block erwartet");
+            return self.err("expected an indented block");
         }
         Ok(())
     }
@@ -203,7 +203,7 @@ impl Parser {
     fn stmt(&mut self) -> R<Stmt> {
         self.depth += 1;
         if self.depth > 64 {
-            return self.err("zu tief verschachtelt");
+            return self.err("nested too deeply");
         }
         let r = self.stmt_inner();
         self.depth -= 1;
@@ -292,7 +292,7 @@ impl Parser {
             let mut value = self.expr()?;
             if let Some(op) = op {
                 if has_call(&index) {
-                    return self.err("Funktionsaufruf im Index ist hier nicht erlaubt");
+                    return self.err("a function call in the index is not allowed here");
                 }
                 let idx = self.renumber(&index);
                 let cur = self.mk(line, ExprKind::Index(name.clone(), Box::new(idx)));
@@ -316,7 +316,7 @@ impl Parser {
             Tok::Sym("+=") => Ok(Some(BinOp::Add)),
             Tok::Sym("-=") => Ok(Some(BinOp::Sub)),
             Tok::Sym("*=") => Ok(Some(BinOp::Mul)),
-            _ => self.err("'=' erwartet"),
+            _ => self.err("expected '='"),
         }
     }
 
@@ -324,7 +324,7 @@ impl Parser {
         Expr { id: self.id(), line, kind }
     }
 
-    /// Kopie eines Ausdrucks mit frischen ids.
+    /// Copy of an expression with fresh ids.
     fn renumber(&mut self, e: &Expr) -> Expr {
         let kind = match &e.kind {
             ExprKind::Neg(a) => ExprKind::Neg(Box::new(self.renumber(a))),
@@ -341,7 +341,7 @@ impl Parser {
     pub fn expr(&mut self) -> R<Expr> {
         self.depth += 1;
         if self.depth > 64 {
-            return self.err("Ausdruck zu tief verschachtelt");
+            return self.err("expression nested too deeply");
         }
         let r = self.binary(0);
         self.depth -= 1;
@@ -370,7 +370,7 @@ impl Parser {
                 }
             }
             3 => {
-                // Vergleiche, auch verkettet: 0 <= i < n
+                // comparisons, also chained: 0 <= i < n
                 let mut lhs = self.binary(4)?;
                 let mut chain: Option<Expr> = None;
                 loop {
@@ -387,7 +387,7 @@ impl Parser {
                     let rhs = self.binary(4)?;
                     let left = if chain.is_some() {
                         if has_call(&lhs) {
-                            return self.err("Funktionsaufruf in verkettetem Vergleich");
+                            return self.err("function call in a chained comparison");
                         }
                         self.renumber(&lhs)
                     } else {
@@ -422,7 +422,7 @@ impl Parser {
                 if self.eat_sym("-") {
                     self.depth += 1;
                     if self.depth > 64 {
-                        return self.err("Ausdruck zu tief verschachtelt");
+                        return self.err("expression nested too deeply");
                     }
                     let e = self.binary(6)?;
                     self.depth -= 1;

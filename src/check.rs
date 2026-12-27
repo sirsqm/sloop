@@ -1,4 +1,4 @@
-//! Typ-, Effekt- und Mutationsprüfung.
+//! Type, effect and mutation checking.
 
 use crate::ast::*;
 use crate::Error;
@@ -9,7 +9,7 @@ type R<T> = Result<T, Error>;
 #[derive(Clone)]
 struct Var {
     ty: Type,
-    /// Darf neu zugewiesen (Skalar) bzw. verändert (Liste) werden.
+    /// May be reassigned (scalar) or modified (list).
     mutable: bool,
 }
 
@@ -23,7 +23,7 @@ pub fn check(fns: &[Function]) -> R<()> {
     let mut map = HashMap::new();
     for f in fns {
         if map.insert(f.name.as_str(), f).is_some() {
-            return Err(Error::new(f.line, format!("'{}' ist doppelt definiert", f.name)));
+            return Err(Error::new(f.line, format!("'{}' is defined twice", f.name)));
         }
     }
     for f in fns {
@@ -31,14 +31,14 @@ pub fn check(fns: &[Function]) -> R<()> {
         for p in &f.params {
             let v = Var { ty: p.ty, mutable: p.mutable };
             if cx.vars.insert(p.name.clone(), v).is_some() {
-                return Err(Error::new(f.line, format!("Parameter '{}' doppelt", p.name)));
+                return Err(Error::new(f.line, format!("duplicate parameter '{}'", p.name)));
             }
         }
         if f.ret == Type::List {
-            return Err(Error::new(f.line, "Listen können noch nicht zurückgegeben werden"));
+            return Err(Error::new(f.line, "lists cannot be returned yet"));
         }
         if f.name == "main" && (!f.params.is_empty() || f.ret != Type::Unit || !f.requires.is_empty()) {
-            return Err(Error::new(f.line, "main hat keine Parameter, Rückgabe oder requires"));
+            return Err(Error::new(f.line, "main takes no parameters, return value or requires"));
         }
         for r in &f.requires {
             cx.spec(r)?;
@@ -52,20 +52,20 @@ pub fn check(fns: &[Function]) -> R<()> {
         cx.vars.remove("result");
         let returns = cx.block(&f.body, true)?;
         if !returns && f.ret != Type::Unit {
-            return Err(Error::new(f.line, format!("'{}' gibt nicht auf jedem Weg etwas zurück", f.name)));
+            return Err(Error::new(f.line, format!("'{}' does not return a value on every path", f.name)));
         }
     }
     Ok(())
 }
 
 impl<'a> Ctx<'a> {
-    /// Liefert true, wenn jeder Weg durch den Block mit return endet.
+    /// Returns true if every path through the block ends in return.
     fn block(&mut self, stmts: &[Stmt], top: bool) -> R<bool> {
         let outer = self.vars.clone();
         let mut returned = false;
         for s in stmts {
             if returned {
-                return Err(Error::new(s.line, "Code nach return wird nie ausgeführt"));
+                return Err(Error::new(s.line, "code after return is never executed"));
             }
             returned = self.stmt(s, top)?;
         }
@@ -92,24 +92,24 @@ impl<'a> Ctx<'a> {
                     _ => self.expr(value, false)?,
                 };
                 if ty == Type::Unit {
-                    return Err(err("diese Funktion gibt nichts zurück".into()));
+                    return Err(err("this function returns nothing".into()));
                 }
                 if ann.is_some_and(|a| a != ty) {
-                    return Err(err(format!("Typ passt nicht: {} erwartet, {} gefunden", ann.unwrap().name(), ty.name())));
+                    return Err(err(format!("type mismatch: expected {}, found {}", ann.unwrap().name(), ty.name())));
                 }
                 if let Some(v) = self.vars.get(name) {
                     if ty == Type::List || v.ty == Type::List {
-                        return Err(err(format!("die Liste '{name}' kann nicht neu zugewiesen werden")));
+                        return Err(err(format!("the list '{name}' cannot be reassigned")));
                     }
                     if !v.mutable {
-                        return Err(err(format!("'{name}' ist unveränderlich (Parameter oder Schleifenzähler)")));
+                        return Err(err(format!("'{name}' is immutable (parameter or loop counter)")));
                     }
                     if v.ty != ty {
-                        return Err(err(format!("'{name}' hat den Typ {}", v.ty.name())));
+                        return Err(err(format!("'{name}' has type {}", v.ty.name())));
                     }
                 } else {
                     if ty == Type::List && (!top || !matches!(value.kind, ExprKind::ListLit(_) | ExprKind::Zeros(_))) {
-                        return Err(err("Listen können nur direkt im Funktionsrumpf angelegt werden".into()));
+                        return Err(err("lists can only be created directly in the function body".into()));
                     }
                     self.vars.insert(name.clone(), Var { ty, mutable: true });
                 }
@@ -118,10 +118,10 @@ impl<'a> Ctx<'a> {
             StmtKind::IndexAssign { name, index, value } => {
                 let v = self.lookup(name, s.line)?;
                 if v.ty != Type::List {
-                    return Err(err(format!("'{name}' ist keine Liste")));
+                    return Err(err(format!("'{name}' is not a list")));
                 }
                 if !v.mutable {
-                    return Err(err(format!("'{name}' ist nicht 'mut' und darf nicht verändert werden")));
+                    return Err(err(format!("'{name}' is not 'mut' and must not be modified")));
                 }
                 self.expect(index, Type::I64)?;
                 self.expect(value, Type::I64)?;
@@ -145,7 +145,7 @@ impl<'a> Ctx<'a> {
                 self.expect(lo, Type::I64)?;
                 self.expect(hi, Type::I64)?;
                 if self.vars.contains_key(var) {
-                    return Err(err(format!("'{var}' ist schon vergeben")));
+                    return Err(err(format!("'{var}' is already in use")));
                 }
                 self.vars.insert(var.clone(), Var { ty: Type::I64, mutable: false });
                 for i in invariants {
@@ -159,7 +159,7 @@ impl<'a> Ctx<'a> {
                 match value {
                     Some(v) if self.f.ret != Type::Unit => self.expect(v, self.f.ret)?,
                     None if self.f.ret == Type::Unit => {}
-                    _ => return Err(err("return passt nicht zum Rückgabetyp".into())),
+                    _ => return Err(err("return does not match the return type".into())),
                 }
                 Ok(true)
             }
@@ -169,11 +169,11 @@ impl<'a> Ctx<'a> {
             }
             StmtKind::Print(e) => {
                 if !self.f.uses_io {
-                    return Err(err(format!("'{}' nutzt print, deklariert aber nicht 'uses io'", self.f.name)));
+                    return Err(err(format!("'{}' uses print but does not declare 'uses io'", self.f.name)));
                 }
                 let t = self.expr(e, false)?;
                 if t != Type::I64 && t != Type::Bool {
-                    return Err(err("print kann nur i64 und bool ausgeben".into()));
+                    return Err(err("print only accepts i64 and bool".into()));
                 }
                 Ok(false)
             }
@@ -188,13 +188,13 @@ impl<'a> Ctx<'a> {
         self.vars
             .get(name)
             .cloned()
-            .ok_or_else(|| Error::new(line, format!("'{name}' ist nicht definiert")))
+            .ok_or_else(|| Error::new(line, format!("'{name}' is not defined")))
     }
 
     fn expect(&mut self, e: &Expr, want: Type) -> R<()> {
         let got = self.expr(e, false)?;
         if got != want {
-            return Err(Error::new(e.line, format!("{} erwartet, {} gefunden", want.name(), got.name())));
+            return Err(Error::new(e.line, format!("expected {}, found {}", want.name(), got.name())));
         }
         Ok(())
     }
@@ -202,27 +202,27 @@ impl<'a> Ctx<'a> {
     fn spec(&mut self, e: &Expr) -> R<()> {
         let t = self.expr(e, true)?;
         if t != Type::Bool {
-            return Err(Error::new(e.line, "Vertrag muss bool ergeben"));
+            return Err(Error::new(e.line, "a contract must be a bool"));
         }
         Ok(())
     }
 
-    /// `whole`: der Aufruf steht allein oder ist die ganze rechte Seite.
+    /// `whole`: the call stands alone or is the entire right-hand side.
     fn call(&mut self, e: &Expr, whole: bool) -> R<Type> {
         let ExprKind::Call(name, args) = &e.kind else { unreachable!() };
         let err = |m: String| Error::new(e.line, m);
-        let callee = *self.fns.get(name.as_str()).ok_or_else(|| err(format!("unbekannte Funktion '{name}'")))?;
+        let callee = *self.fns.get(name.as_str()).ok_or_else(|| err(format!("unknown function '{name}'")))?;
         if name == "main" {
-            return Err(err("main kann nicht aufgerufen werden".into()));
+            return Err(err("main cannot be called".into()));
         }
         if callee.uses_io && !self.f.uses_io {
-            return Err(err(format!("'{name}' braucht 'uses io', '{}' deklariert es nicht", self.f.name)));
+            return Err(err(format!("'{name}' needs 'uses io', but '{}' does not declare it", self.f.name)));
         }
         if args.len() != callee.params.len() {
-            return Err(err(format!("'{name}' erwartet {} Argumente", callee.params.len())));
+            return Err(err(format!("'{name}' expects {} arguments", callee.params.len())));
         }
         if !whole && callee.params.iter().any(|p| p.mutable) {
-            return Err(err(format!("'{name}' verändert Listen und muss allein in einer Zeile stehen")));
+            return Err(err(format!("'{name}' modifies lists and must stand alone on its line")));
         }
         for (i, (a, p)) in args.iter().zip(&callee.params).enumerate() {
             if p.ty != Type::List {
@@ -230,20 +230,20 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let ExprKind::Var(n) = &a.kind else {
-                return Err(err("eine Liste muss als Name übergeben werden".into()));
+                return Err(err("a list must be passed by name".into()));
             };
             let v = self.lookup(n, a.line)?;
             if v.ty != Type::List {
-                return Err(err(format!("'{n}' ist keine Liste")));
+                return Err(err(format!("'{n}' is not a list")));
             }
             if p.mutable {
                 if !v.mutable {
-                    return Err(err(format!("'{n}' ist nicht 'mut'")));
+                    return Err(err(format!("'{n}' is not 'mut'")));
                 }
-                // Kein Aliasing: eine veränderbare Liste darf nur einmal vorkommen.
+                // No aliasing: a mutable list may appear only once.
                 let twice = args.iter().enumerate().any(|(j, b)| j != i && matches!(&b.kind, ExprKind::Var(m) if m == n));
                 if twice {
-                    return Err(err(format!("'{n}' wird veränderbar und zugleich ein zweites Mal übergeben")));
+                    return Err(err(format!("'{n}' is passed as mutable and a second time")));
                 }
             }
         }
@@ -254,7 +254,7 @@ impl<'a> Ctx<'a> {
         let err = |m: &str| Error::new(e.line, m);
         let want = |cx: &mut Self, x: &Expr, t: Type| -> R<()> {
             if cx.expr(x, spec)? != t {
-                return Err(Error::new(x.line, format!("{} erwartet", t.name())));
+                return Err(Error::new(x.line, format!("expected {}", t.name())));
             }
             Ok(())
         };
@@ -264,7 +264,7 @@ impl<'a> Ctx<'a> {
             ExprKind::Var(n) => {
                 let t = self.lookup(n, e.line)?.ty;
                 if t == Type::List {
-                    return Err(err("eine Liste kann hier nicht als Wert stehen"));
+                    return Err(err("a list cannot be used as a value here"));
                 }
                 t
             }
@@ -298,34 +298,34 @@ impl<'a> Ctx<'a> {
             }
             ExprKind::Index(n, i) => {
                 if self.lookup(n, e.line)?.ty != Type::List {
-                    return Err(err("Index nur auf Listen"));
+                    return Err(err("only lists can be indexed"));
                 }
                 want(self, i, Type::I64)?;
                 Type::I64
             }
             ExprKind::Len(n) => {
                 if self.lookup(n, e.line)?.ty != Type::List {
-                    return Err(err("len nur auf Listen"));
+                    return Err(err("len only works on lists"));
                 }
                 Type::I64
             }
             ExprKind::Call(..) => {
                 if spec {
-                    return Err(err("Verträge dürfen keine Funktionen aufrufen"));
+                    return Err(err("contracts must not call functions"));
                 }
                 self.call(e, false)?
             }
             ExprKind::ListLit(_) | ExprKind::Zeros(_) => {
-                return Err(err("Liste nur als 'name = [...]' oder 'name = zeros(n)'"))
+                return Err(err("lists only as 'name = [...]' or 'name = zeros(n)'"))
             }
             ExprKind::All { body, var, lo, hi } => {
                 if !spec {
-                    return Err(err("all(...) gibt es nur in Verträgen"));
+                    return Err(err("all(...) is only allowed in contracts"));
                 }
                 want(self, lo, Type::I64)?;
                 want(self, hi, Type::I64)?;
                 if self.vars.contains_key(var) {
-                    return Err(err("Name in all(...) ist schon vergeben"));
+                    return Err(err("name in all(...) is already in use"));
                 }
                 self.vars.insert(var.clone(), Var { ty: Type::I64, mutable: false });
                 let r = want(self, body, Type::Bool);

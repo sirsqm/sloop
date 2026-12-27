@@ -1,5 +1,5 @@
-//! Erzeugt LLVM IR als Text. Bewiesene Pflichten erzeugen keine Prüfung und
-//! dürfen als `nsw` / `inbounds` an LLVM weitergegeben werden.
+//! Emits LLVM IR as text. Proven obligations emit no check and may be passed
+//! on to LLVM as `nsw` / `inbounds`.
 
 use crate::ast::*;
 use crate::verify::{Key, Kind};
@@ -8,7 +8,7 @@ use std::fmt::Write;
 
 #[derive(Clone)]
 enum Slot {
-    /// Zeiger auf einen Stack-Platz mit diesem Typ.
+    /// Pointer to a stack slot of this type.
     Scalar(String, Type),
     List { ptr: String, len: String },
 }
@@ -75,7 +75,7 @@ pub fn emit(fns: &[Function], proven: &HashSet<Key>) -> String {
          }\n",
     );
     for (i, s) in strings.iter().enumerate() {
-        // Meldungen als Bytes kodieren, damit Umlaute und Anführungszeichen sicher sind.
+        // encode messages byte by byte so quotes and non-ASCII are safe
         let mut enc = String::new();
         for b in s.bytes() {
             if (b' '..=b'~').contains(&b) && b != b'"' && b != b'\\' {
@@ -122,11 +122,11 @@ impl<'a> Gen<'a> {
         p
     }
 
-    /// Bricht mit Meldung ab, wenn `ok` falsch ist.
+    /// Aborts with a message if `ok` is false.
     fn guard(&mut self, ok: &str, line: usize, what: &str) {
         let (yes, no) = (self.label(), self.label());
         let id = self.strings.len();
-        self.strings.push(format!("sloop: Zeile {line}: {what} verletzt"));
+        self.strings.push(format!("sloop: line {line}: {what} failed"));
         self.line(format!("br i1 {ok}, label %{yes}, label %{no}"));
         self.place(&no);
         self.line(format!("call void @sl_fail(ptr @.msg{id})"));
@@ -143,7 +143,7 @@ impl<'a> Gen<'a> {
         let r = self.val(format!("extractvalue {{{ty}, i1}} {pair}, 0"));
         let o = self.val(format!("extractvalue {{{ty}, i1}} {pair}, 1"));
         let ok = self.val(format!("xor i1 {o}, true"));
-        self.guard(&ok, line, "Überlauf-Prüfung");
+        self.guard(&ok, line, "overflow check");
         r
     }
 
@@ -152,7 +152,7 @@ impl<'a> Gen<'a> {
         let mut params = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
             if p.ty == Type::List {
-                // Kein Aliasing: in Sloop garantiert der Prüfer das, C-Aufrufer müssen es einhalten.
+                // no aliasing: the checker guarantees it in Sloop, C callers must respect it
                 let ro = if p.mutable { "" } else { " readonly" };
                 params.push(format!("ptr noalias{ro} %p{i}, i64 %n{i}"));
                 self.env.insert(p.name.clone(), Slot::List { ptr: format!("%p{i}"), len: format!("%n{i}") });
@@ -179,7 +179,7 @@ impl<'a> Gen<'a> {
         .unwrap();
     }
 
-    /// ensures prüfen, Listen freigeben, zurückkehren.
+    /// Check ensures, free lists, return.
     fn finish(&mut self, site: usize, line: usize, result: Option<String>) {
         let f = self.f;
         if let Some(r) = &result {
@@ -191,7 +191,7 @@ impl<'a> Gen<'a> {
         for (k, e) in f.ensures.iter().enumerate() {
             if !self.is_proven(site, Kind::Ensures(k)) {
                 let ok = self.spec(e);
-                self.guard(&ok, line, &format!("ensures aus Zeile {}", e.line));
+                self.guard(&ok, line, &format!("ensures from line {}", e.line));
             }
         }
         self.env.remove("result");
@@ -222,9 +222,9 @@ impl<'a> Gen<'a> {
         let inb = if self.is_proven(id, Kind::Bounds) {
             "inbounds "
         } else {
-            // Vorzeichenloser Vergleich deckt negative Indizes mit ab.
+            // the unsigned comparison also covers negative indices
             let ok = self.val(format!("icmp ult i64 {idx}, {len}"));
-            self.guard(&ok, line, "Index-Prüfung");
+            self.guard(&ok, line, "index check");
             ""
         };
         self.val(format!("getelementptr {inb}i64, ptr {ptr}, i64 {idx}"))
@@ -256,7 +256,7 @@ impl<'a> Gen<'a> {
                     let len = self.expr(n);
                     if !self.is_proven(value.id, Kind::Size) {
                         let ok = self.val(format!("icmp ult i64 {len}, 1152921504606846976"));
-                        self.guard(&ok, value.line, "Listengröße");
+                        self.guard(&ok, value.line, "list size");
                     }
                     self.new_list(name, &len, value.line);
                 }
@@ -365,12 +365,12 @@ impl<'a> Gen<'a> {
     }
 
     fn new_list(&mut self, name: &str, len: &str, line: usize) -> String {
-        // calloc(0) darf NULL liefern, darum mindestens ein Element.
+        // calloc(0) may return NULL, so allocate at least one element
         let empty = self.val(format!("icmp eq i64 {len}, 0"));
         let n = self.val(format!("select i1 {empty}, i64 1, i64 {len}"));
         let ptr = self.val(format!("call ptr @calloc(i64 {n}, i64 8)"));
         let ok = self.val(format!("icmp ne ptr {ptr}, null"));
-        self.guard(&ok, line, "Speicherreservierung");
+        self.guard(&ok, line, "memory allocation");
         self.heap.push(ptr.clone());
         self.env.insert(name.to_string(), Slot::List { ptr: ptr.clone(), len: len.to_string() });
         ptr
@@ -436,7 +436,7 @@ impl<'a> Gen<'a> {
                     Div | Mod => {
                         if !self.is_proven(e.id, Kind::DivZero) {
                             let ok = self.val(format!("icmp ne i64 {b}, 0"));
-                            self.guard(&ok, e.line, "Division durch null:");
+                            self.guard(&ok, e.line, "division by zero check");
                         }
                         if *op == Div {
                             if !self.is_proven(e.id, Kind::Overflow) {
@@ -444,11 +444,11 @@ impl<'a> Gen<'a> {
                                 let y = self.val(format!("icmp eq i64 {b}, -1"));
                                 let both = self.val(format!("and i1 {x}, {y}"));
                                 let ok = self.val(format!("xor i1 {both}, true"));
-                                self.guard(&ok, e.line, "Überlauf-Prüfung");
+                                self.guard(&ok, e.line, "overflow check");
                             }
                             self.floor_div("i64", &a, &b)
                         } else {
-                            // MIN % -1 wäre in LLVM undefiniert; das Ergebnis ist immer 0.
+                            // MIN % -1 is undefined in LLVM; the result is always 0
                             let m1 = self.val(format!("icmp eq i64 {b}, -1"));
                             let safe = self.val(format!("select i1 {m1}, i64 1, i64 {b}"));
                             self.floor_mod("i64", &a, &safe)
@@ -467,7 +467,7 @@ impl<'a> Gen<'a> {
                 _ => unreachable!(),
             },
             ExprKind::Call(name, args) => self.call(e, name, args),
-            _ => unreachable!("vom Typprüfer ausgeschlossen"),
+            _ => unreachable!("ruled out by the type checker"),
         }
     }
 
@@ -484,7 +484,7 @@ impl<'a> Gen<'a> {
         self.val(format!("icmp {c} {ty} {a}, {b}"))
     }
 
-    /// true, wenn C-Division und abrundende Division sich unterscheiden.
+    /// True if C division and floor division differ.
     fn needs_adjust(&mut self, ty: &str, a: &str, b: &str) -> String {
         let r = self.val(format!("srem {ty} {a}, {b}"));
         let nz = self.val(format!("icmp ne {ty} {r}, 0"));
@@ -541,12 +541,12 @@ impl<'a> Gen<'a> {
                 inner.insert(p.name.clone(), Slot::Scalar(slot, p.ty));
             }
         }
-        // Unbewiesene requires an der Aufrufstelle prüfen.
+        // check unproven requires at the call site
         let caller = std::mem::replace(&mut self.env, inner);
         for (k, r) in callee.requires.iter().enumerate() {
             if !self.is_proven(e.id, Kind::Requires(k)) {
                 let ok = self.spec(r);
-                self.guard(&ok, e.line, &format!("requires von {name}"));
+                self.guard(&ok, e.line, &format!("requires of {name}"));
             }
         }
         self.env = caller;
@@ -559,8 +559,8 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Vertrag zur Laufzeit auswerten. Gerechnet wird mit i128 und Überlaufprüfung,
-    /// weil Verträge mathematische ganze Zahlen meinen.
+    /// Evaluate a contract at runtime, using i128 with overflow checks because
+    /// contracts mean mathematical integers.
     fn spec(&mut self, e: &Expr) -> String {
         if self.type_of_spec(e) == Type::I64 {
             return self.spec_int(e);
@@ -640,7 +640,7 @@ impl<'a> Gen<'a> {
                 let Slot::List { ptr, len } = self.env[n].clone() else { unreachable!() };
                 let len = self.val(format!("sext i64 {len} to i128"));
                 let ok = self.val(format!("icmp ult i128 {i}, {len}"));
-                self.guard(&ok, e.line, "Index-Prüfung im Vertrag");
+                self.guard(&ok, e.line, "index check in contract");
                 let t = self.val(format!("trunc i128 {i} to i64"));
                 let p = self.val(format!("getelementptr i64, ptr {ptr}, i64 {t}"));
                 let v = self.val(format!("load i64, ptr {p}"));
@@ -655,12 +655,12 @@ impl<'a> Gen<'a> {
                     BinOp::Mul => self.checked("i128", "mul", &a, &b, e.line),
                     BinOp::Div | BinOp::Mod => {
                         let nz = self.val(format!("icmp ne i128 {b}, 0"));
-                        self.guard(&nz, e.line, "Division durch null:");
+                        self.guard(&nz, e.line, "division by zero check");
                         let m1 = self.val(format!("icmp eq i128 {b}, -1"));
                         let min = self.val(format!("icmp eq i128 {a}, -170141183460469231731687303715884105728"));
                         let both = self.val(format!("and i1 {m1}, {min}"));
                         let ok = self.val(format!("xor i1 {both}, true"));
-                        self.guard(&ok, e.line, "Überlauf-Prüfung");
+                        self.guard(&ok, e.line, "overflow check");
                         if *op == BinOp::Div {
                             self.floor_div("i128", &a, &b)
                         } else {

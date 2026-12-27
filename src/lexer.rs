@@ -1,4 +1,4 @@
-//! Zerlegt den Quelltext in Token, inklusive Einrückung wie in Python.
+//! Splits the source into tokens, including Python-style indentation.
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Tok {
@@ -19,7 +19,7 @@ const SYMBOLS: &[&str] = &[
 pub fn lex(src: &str) -> Result<Vec<(Tok, usize)>, (usize, String)> {
     let mut out = Vec::new();
     let mut indents = vec![0usize];
-    let mut depth = 0usize; // offene Klammern
+    let mut depth = 0usize; // open brackets
     let mut line_no = 0;
     for (n, line) in src.lines().enumerate() {
         line_no = n + 1;
@@ -30,7 +30,7 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, usize)>, (usize, String)> {
         if depth == 0 {
             let indent = code.len() - code.trim_start_matches(' ').len();
             if code[indent..].starts_with('\t') {
-                return Err((line_no, "Tabs sind nicht erlaubt, nutze Leerzeichen".into()));
+                return Err((line_no, "tabs are not allowed, use spaces".into()));
             }
             if indent > *indents.last().unwrap() {
                 indents.push(indent);
@@ -41,7 +41,7 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, usize)>, (usize, String)> {
                 out.push((Tok::Dedent, line_no));
             }
             if indent != *indents.last().unwrap() {
-                return Err((line_no, "Einrückung passt zu keinem Block".into()));
+                return Err((line_no, "indentation does not match any block".into()));
             }
         }
         let mut rest = code.trim();
@@ -56,7 +56,7 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, usize)>, (usize, String)> {
                 let text = rest[..end].replace('_', "");
                 let v = text
                     .parse()
-                    .map_err(|_| (line_no, format!("Zahl {text} passt nicht in i64")))?;
+                    .map_err(|_| (line_no, format!("number {text} does not fit in i64")))?;
                 out.push((Tok::Int(v), line_no));
                 rest = &rest[end..];
             } else if c.is_ascii_alphabetic() || c == '_' {
@@ -74,7 +74,7 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, usize)>, (usize, String)> {
                 out.push((Tok::Sym(s), line_no));
                 rest = &rest[s.len()..];
             } else {
-                return Err((line_no, format!("unbekanntes Zeichen '{c}'")));
+                return Err((line_no, format!("unknown character '{c}'")));
             }
         }
         if depth == 0 {

@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <time.h>
 
-int64_t sl_summe(const int64_t *xs, int64_t len);
+int64_t sl_sum(const int64_t *xs, int64_t len);
 
 static double now(void) {
     struct timespec t;
@@ -18,12 +18,12 @@ int main(void) {
     for (int run = 0; run < 7; run++) {
         double t = now();
         for (int r = 0; r < 200000; r++) {
-            xs[r % 4096] ^= 1; /* verhindert, dass Aufrufe zusammengelegt werden */
-            sink += sl_summe(xs, 4096);
+            xs[r % 4096] ^= 1; /* stops the calls from being merged */
+            sink += sl_sum(xs, 4096);
         }
         double d = now() - t;
         if (d < best) best = d;
     }
-    printf("%.3f s   (Prüfsumme %lld)\n", best, (long long)sink);
+    printf("%.3f s   (checksum %lld)\n", best, (long long)sink);
     return 0;
 }
