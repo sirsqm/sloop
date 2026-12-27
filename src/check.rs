@@ -6,20 +6,37 @@ use std::collections::HashMap;
 
 type R<T> = Result<T, Error>;
 
+/// Type of every expression, by id.
+pub type Types = HashMap<usize, Type>;
+
 #[derive(Clone)]
 struct Var {
     ty: Type,
     /// May be reassigned (scalar) or modified (list).
     mutable: bool,
+    /// A list created in this function, which may therefore be returned.
+    owned: bool,
 }
 
 struct Ctx<'a> {
     fns: HashMap<&'a str, &'a Function>,
     f: &'a Function,
     vars: HashMap<String, Var>,
+    structs: &'a [StructDef],
+    types: &'a mut Types,
 }
 
-pub fn check(fns: &[Function]) -> R<()> {
+pub fn check(program: &Program) -> R<Types> {
+    let fns = &program.fns;
+    let mut types = Types::new();
+    for s in &program.structs {
+        if s.fields.is_empty() {
+            return Err(Error::new(s.line, format!("struct '{}' has no fields", s.name)));
+        }
+        if fns.iter().any(|f| f.name == s.name) {
+            return Err(Error::new(s.line, format!("'{}' is defined twice", s.name)));
+        }
+    }
     let mut map = HashMap::new();
     for f in fns {
         if map.insert(f.name.as_str(), f).is_some() {
@@ -27,15 +44,12 @@ pub fn check(fns: &[Function]) -> R<()> {
         }
     }
     for f in fns {
-        let mut cx = Ctx { fns: map.clone(), f, vars: HashMap::new() };
+        let mut cx = Ctx { fns: map.clone(), f, vars: HashMap::new(), structs: &program.structs, types: &mut types };
         for p in &f.params {
-            let v = Var { ty: p.ty, mutable: p.mutable };
+            let v = Var { ty: p.ty, mutable: p.mutable, owned: false };
             if cx.vars.insert(p.name.clone(), v).is_some() {
                 return Err(Error::new(f.line, format!("duplicate parameter '{}'", p.name)));
             }
-        }
-        if f.ret == Type::List {
-            return Err(Error::new(f.line, "lists cannot be returned yet"));
         }
         if f.name == "main" && (!f.params.is_empty() || f.ret != Type::Unit || !f.requires.is_empty()) {
             return Err(Error::new(f.line, "main takes no parameters, return value or requires"));
@@ -44,7 +58,7 @@ pub fn check(fns: &[Function]) -> R<()> {
             cx.spec(r)?;
         }
         if f.ret != Type::Unit {
-            cx.vars.insert("result".into(), Var { ty: f.ret, mutable: false });
+            cx.vars.insert("result".into(), Var { ty: f.ret, mutable: false, owned: false });
         }
         for e in &f.ensures {
             cx.spec(e)?;
@@ -55,7 +69,7 @@ pub fn check(fns: &[Function]) -> R<()> {
             return Err(Error::new(f.line, format!("'{}' does not return a value on every path", f.name)));
         }
     }
-    Ok(())
+    Ok(types)
 }
 
 impl<'a> Ctx<'a> {
@@ -76,29 +90,45 @@ impl<'a> Ctx<'a> {
     fn stmt(&mut self, s: &Stmt, top: bool) -> R<bool> {
         let err = |m: String| Error::new(s.line, m);
         match &s.kind {
-            StmtKind::Assign { name, ann, value } => {
+            StmtKind::Assign { name, ann, value, fresh } => {
                 let ty = match &value.kind {
                     ExprKind::ListLit(items) => {
+                        let elem = match (ann, items.first()) {
+                            (Some(Type::List(e)), _) => *e,
+                            (_, Some(first)) => match self.expr(first, false)? {
+                                Type::F64 => Elem::F64,
+                                _ => Elem::I64,
+                            },
+                            _ => return Err(err("an empty list needs a type annotation".into())),
+                        };
                         for i in items {
-                            self.expect(i, Type::I64)?;
+                            self.expect(i, elem.ty())?;
                         }
-                        Type::List
+                        Type::List(elem)
                     }
                     ExprKind::Zeros(n) => {
                         self.expect(n, Type::I64)?;
-                        Type::List
+                        match ann {
+                            Some(Type::List(e)) => Type::List(*e),
+                            _ => Type::List(Elem::I64),
+                        }
                     }
                     ExprKind::Call(..) => self.call(value, true)?,
                     _ => self.expr(value, false)?,
                 };
+                self.types.insert(value.id, ty);
                 if ty == Type::Unit {
                     return Err(err("this function returns nothing".into()));
                 }
                 if ann.is_some_and(|a| a != ty) {
                     return Err(err(format!("type mismatch: expected {}, found {}", ann.unwrap().name(), ty.name())));
                 }
+                let is_list = matches!(ty, Type::List(_));
                 if let Some(v) = self.vars.get(name) {
-                    if ty == Type::List || v.ty == Type::List {
+                    if *fresh {
+                        return Err(err(format!("'{name}' is already in use")));
+                    }
+                    if is_list || matches!(v.ty, Type::List(_)) {
                         return Err(err(format!("the list '{name}' cannot be reassigned")));
                     }
                     if !v.mutable {
@@ -108,23 +138,33 @@ impl<'a> Ctx<'a> {
                         return Err(err(format!("'{name}' has type {}", v.ty.name())));
                     }
                 } else {
-                    if ty == Type::List && (!top || !matches!(value.kind, ExprKind::ListLit(_) | ExprKind::Zeros(_))) {
+                    let creates = matches!(value.kind, ExprKind::ListLit(_) | ExprKind::Zeros(_) | ExprKind::Call(..));
+                    if is_list && (!top || !creates) {
                         return Err(err("lists can only be created directly in the function body".into()));
                     }
-                    self.vars.insert(name.clone(), Var { ty, mutable: true });
+                    self.vars.insert(name.clone(), Var { ty, mutable: true, owned: is_list });
                 }
+                Ok(false)
+            }
+            StmtKind::FieldAssign { name, field, value } => {
+                let v = self.lookup(name, s.line)?;
+                if !v.mutable {
+                    return Err(err(format!("'{name}' is immutable")));
+                }
+                let t = self.field(v.ty, field, s.line)?;
+                self.expect(value, t)?;
                 Ok(false)
             }
             StmtKind::IndexAssign { name, index, value } => {
                 let v = self.lookup(name, s.line)?;
-                if v.ty != Type::List {
+                let Type::List(elem) = v.ty else {
                     return Err(err(format!("'{name}' is not a list")));
-                }
+                };
                 if !v.mutable {
                     return Err(err(format!("'{name}' is not 'mut' and must not be modified")));
                 }
                 self.expect(index, Type::I64)?;
-                self.expect(value, Type::I64)?;
+                self.expect(value, elem.ty())?;
                 Ok(false)
             }
             StmtKind::If { cond, then, els } => {
@@ -147,7 +187,7 @@ impl<'a> Ctx<'a> {
                 if self.vars.contains_key(var) {
                     return Err(err(format!("'{var}' is already in use")));
                 }
-                self.vars.insert(var.clone(), Var { ty: Type::I64, mutable: false });
+                self.vars.insert(var.clone(), Var { ty: Type::I64, mutable: false, owned: false });
                 for i in invariants {
                     self.spec(i)?;
                 }
@@ -157,6 +197,18 @@ impl<'a> Ctx<'a> {
             }
             StmtKind::Return(value) => {
                 match value {
+                    Some(v) if matches!(self.f.ret, Type::List(_)) => {
+                        let owned = match &v.kind {
+                            ExprKind::Var(n) => Some(self.lookup(n, v.line)?),
+                            _ => None,
+                        };
+                        match owned {
+                            Some(o) if o.owned && o.ty == self.f.ret => {
+                                self.types.insert(v.id, o.ty);
+                            }
+                            _ => return Err(err(format!("return the name of a {} created in this function", self.f.ret.name()))),
+                        }
+                    }
                     Some(v) if self.f.ret != Type::Unit => self.expect(v, self.f.ret)?,
                     None if self.f.ret == Type::Unit => {}
                     _ => return Err(err("return does not match the return type".into())),
@@ -172,13 +224,15 @@ impl<'a> Ctx<'a> {
                     return Err(err(format!("'{}' uses print but does not declare 'uses io'", self.f.name)));
                 }
                 let t = self.expr(e, false)?;
-                if t != Type::I64 && t != Type::Bool {
-                    return Err(err("print only accepts i64 and bool".into()));
+                if !matches!(t, Type::I64 | Type::F64 | Type::Bool) {
+                    return Err(err("print only accepts i64, f64 and bool".into()));
                 }
                 Ok(false)
             }
             StmtKind::Call(c) => {
-                self.call(c, true)?;
+                if matches!(self.call(c, true)?, Type::List(_)) {
+                    return Err(err("the returned list must be assigned to a new name".into()));
+                }
                 Ok(false)
             }
         }
@@ -211,6 +265,17 @@ impl<'a> Ctx<'a> {
     fn call(&mut self, e: &Expr, whole: bool) -> R<Type> {
         let ExprKind::Call(name, args) = &e.kind else { unreachable!() };
         let err = |m: String| Error::new(e.line, m);
+        if let Some(i) = self.structs.iter().position(|s| &s.name == name) {
+            let fields = self.structs[i].fields.clone();
+            if args.len() != fields.len() {
+                return Err(err(format!("'{name}' has {} fields", fields.len())));
+            }
+            for (a, (_, t)) in args.iter().zip(fields) {
+                self.expect(a, t)?;
+            }
+            self.types.insert(e.id, Type::Struct(i));
+            return Ok(Type::Struct(i));
+        }
         let callee = *self.fns.get(name.as_str()).ok_or_else(|| err(format!("unknown function '{name}'")))?;
         if name == "main" {
             return Err(err("main cannot be called".into()));
@@ -225,7 +290,7 @@ impl<'a> Ctx<'a> {
             return Err(err(format!("'{name}' modifies lists and must stand alone on its line")));
         }
         for (i, (a, p)) in args.iter().zip(&callee.params).enumerate() {
-            if p.ty != Type::List {
+            if !matches!(p.ty, Type::List(_)) {
                 self.expect(a, p.ty)?;
                 continue;
             }
@@ -233,8 +298,8 @@ impl<'a> Ctx<'a> {
                 return Err(err("a list must be passed by name".into()));
             };
             let v = self.lookup(n, a.line)?;
-            if v.ty != Type::List {
-                return Err(err(format!("'{n}' is not a list")));
+            if v.ty != p.ty {
+                return Err(err(format!("'{n}' is not a {}", p.ty.name())));
             }
             if p.mutable {
                 if !v.mutable {
@@ -247,10 +312,32 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+        if !whole && matches!(callee.ret, Type::List(_)) {
+            return Err(err(format!("the list returned by '{name}' must be assigned to a new name")));
+        }
+        self.types.insert(e.id, callee.ret);
         Ok(callee.ret)
     }
 
+    fn field(&self, ty: Type, field: &str, line: usize) -> R<Type> {
+        let Type::Struct(i) = ty else {
+            return Err(Error::new(line, format!("{} has no fields", ty.name())));
+        };
+        self.structs[i]
+            .fields
+            .iter()
+            .find(|(n, _)| n == field)
+            .map(|(_, t)| *t)
+            .ok_or_else(|| Error::new(line, format!("'{}' has no field '{field}'", self.structs[i].name)))
+    }
+
     fn expr(&mut self, e: &Expr, spec: bool) -> R<Type> {
+        let t = self.expr_inner(e, spec)?;
+        self.types.insert(e.id, t);
+        Ok(t)
+    }
+
+    fn expr_inner(&mut self, e: &Expr, spec: bool) -> R<Type> {
         let err = |m: &str| Error::new(e.line, m);
         let want = |cx: &mut Self, x: &Expr, t: Type| -> R<()> {
             if cx.expr(x, spec)? != t {
@@ -261,17 +348,26 @@ impl<'a> Ctx<'a> {
         Ok(match &e.kind {
             ExprKind::Int(_) => Type::I64,
             ExprKind::Bool(_) => Type::Bool,
+            ExprKind::Float(_) => Type::F64,
+            ExprKind::ToFloat(a) => {
+                want(self, a, Type::I64)?;
+                Type::F64
+            }
+            ExprKind::Field(n, f) => {
+                let t = self.lookup(n, e.line)?.ty;
+                self.field(t, f, e.line)?
+            }
             ExprKind::Var(n) => {
                 let t = self.lookup(n, e.line)?.ty;
-                if t == Type::List {
+                if matches!(t, Type::List(_)) {
                     return Err(err("a list cannot be used as a value here"));
                 }
                 t
             }
-            ExprKind::Neg(a) => {
-                want(self, a, Type::I64)?;
-                Type::I64
-            }
+            ExprKind::Neg(a) => match self.expr(a, spec)? {
+                t @ (Type::I64 | Type::F64) => t,
+                _ => return Err(err("expected a number")),
+            },
             ExprKind::Not(a) => {
                 want(self, a, Type::Bool)?;
                 Type::Bool
@@ -286,25 +382,36 @@ impl<'a> Ctx<'a> {
                     }
                     Eq | Ne => {
                         let t = self.expr(a, spec)?;
+                        if matches!(t, Type::Struct(_)) {
+                            return Err(err("structs cannot be compared"));
+                        }
                         want(self, b, t)?;
                         Type::Bool
                     }
                     _ => {
-                        want(self, a, Type::I64)?;
-                        want(self, b, Type::I64)?;
-                        if matches!(op, Lt | Le | Gt | Ge) { Type::Bool } else { Type::I64 }
+                        let t = self.expr(a, spec)?;
+                        let ok = match op {
+                            Div | Mod => t == Type::I64,
+                            FDiv => t == Type::F64,
+                            _ => matches!(t, Type::I64 | Type::F64),
+                        };
+                        if !ok {
+                            return Err(err("wrong operand type ('//' and '%' need i64, '/' needs f64)"));
+                        }
+                        want(self, b, t)?;
+                        if matches!(op, Lt | Le | Gt | Ge) { Type::Bool } else { t }
                     }
                 }
             }
             ExprKind::Index(n, i) => {
-                if self.lookup(n, e.line)?.ty != Type::List {
+                let Type::List(elem) = self.lookup(n, e.line)?.ty else {
                     return Err(err("only lists can be indexed"));
-                }
+                };
                 want(self, i, Type::I64)?;
-                Type::I64
+                elem.ty()
             }
             ExprKind::Len(n) => {
-                if self.lookup(n, e.line)?.ty != Type::List {
+                if !matches!(self.lookup(n, e.line)?.ty, Type::List(_)) {
                     return Err(err("len only works on lists"));
                 }
                 Type::I64
@@ -327,7 +434,7 @@ impl<'a> Ctx<'a> {
                 if self.vars.contains_key(var) {
                     return Err(err("name in all(...) is already in use"));
                 }
-                self.vars.insert(var.clone(), Var { ty: Type::I64, mutable: false });
+                self.vars.insert(var.clone(), Var { ty: Type::I64, mutable: false, owned: false });
                 let r = want(self, body, Type::Bool);
                 self.vars.remove(var);
                 r?;

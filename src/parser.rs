@@ -7,7 +7,7 @@ use crate::Error;
 const KEYWORDS: &[&str] = &[
     "fn", "if", "elif", "else", "while", "for", "in", "return", "assert", "requires", "ensures",
     "invariant", "uses", "mut", "and", "or", "not", "True", "False", "len", "range", "print",
-    "zeros", "all", "result",
+    "zeros", "all", "result", "struct", "float", "i64", "f64", "bool", "list",
 ];
 
 pub struct Parser {
@@ -15,13 +15,14 @@ pub struct Parser {
     pos: usize,
     next_id: usize,
     depth: usize,
+    structs: Vec<StructDef>,
 }
 
 type R<T> = Result<T, Error>;
 
 impl Parser {
     pub fn new(toks: Vec<(Tok, usize)>) -> Self {
-        Parser { toks, pos: 0, next_id: 0, depth: 0 }
+        Parser { toks, pos: 0, next_id: 0, depth: 0, structs: Vec::new() }
     }
 
     fn peek(&self) -> &Tok {
@@ -95,27 +96,65 @@ impl Parser {
         }
     }
 
-    pub fn program(&mut self) -> R<Vec<Function>> {
+    pub fn program(&mut self) -> R<Program> {
         let mut fns = Vec::new();
         while *self.peek() != Tok::Eof {
-            fns.push(self.function()?);
+            if self.is_kw("struct") {
+                self.struct_def()?;
+            } else {
+                fns.push(self.function()?);
+            }
         }
-        Ok(fns)
+        Ok(Program { structs: std::mem::take(&mut self.structs), fns })
+    }
+
+    fn struct_def(&mut self) -> R<()> {
+        let line = self.line();
+        self.kw("struct")?;
+        let name = self.name()?;
+        if self.structs.iter().any(|s| s.name == name) {
+            return self.err(format!("struct '{name}' is defined twice"));
+        }
+        self.open_block()?;
+        let mut fields: Vec<(String, Type)> = Vec::new();
+        while !matches!(self.peek(), Tok::Dedent | Tok::Eof) {
+            let f = self.name()?;
+            self.sym(":")?;
+            let t = self.ty()?;
+            if !matches!(t, Type::I64 | Type::F64 | Type::Bool) {
+                return self.err("struct fields must be i64, f64 or bool");
+            }
+            if fields.iter().any(|(n, _)| *n == f) {
+                return self.err(format!("duplicate field '{f}'"));
+            }
+            fields.push((f, t));
+            self.newline()?;
+        }
+        self.bump();
+        self.structs.push(StructDef { line, name, fields });
+        Ok(())
     }
 
     fn ty(&mut self) -> R<Type> {
         match self.bump() {
             Tok::Ident(s) if s == "i64" => Ok(Type::I64),
+            Tok::Ident(s) if s == "f64" => Ok(Type::F64),
             Tok::Ident(s) if s == "bool" => Ok(Type::Bool),
             Tok::Ident(s) if s == "list" => {
                 self.sym("[")?;
-                if self.ty()? != Type::I64 {
-                    return self.err("only list[i64] exists so far");
-                }
+                let elem = match self.ty()? {
+                    Type::I64 => Elem::I64,
+                    Type::F64 => Elem::F64,
+                    _ => return self.err("lists can only hold i64 or f64"),
+                };
                 self.sym("]")?;
-                Ok(Type::List)
+                Ok(Type::List(elem))
             }
-            _ => self.err("expected a type (i64, bool, list[i64])"),
+            Tok::Ident(s) => match self.structs.iter().position(|d| d.name == s) {
+                Some(i) => Ok(Type::Struct(i)),
+                None => self.err(format!("unknown type '{s}' (structs must be declared before use)")),
+            },
+            _ => self.err("expected a type"),
         }
     }
 
@@ -130,7 +169,7 @@ impl Parser {
             self.sym(":")?;
             let mutable = self.eat_kw("mut");
             let ty = self.ty()?;
-            if mutable && ty != Type::List {
+            if mutable && !matches!(ty, Type::List(_)) {
                 return self.err("'mut' is only allowed for lists");
             }
             params.push(Param { name: pname, ty, mutable });
@@ -237,10 +276,23 @@ impl Parser {
         } else if self.eat_kw("for") {
             let var = self.name()?;
             self.kw("in")?;
-            self.kw("range")?;
-            let (lo, hi) = self.range_args()?;
-            let (invariants, body) = self.loop_block()?;
-            StmtKind::For { var, lo, hi, invariants, body }
+            if self.eat_kw("range") {
+                let (lo, hi) = self.range_args()?;
+                let (invariants, body) = self.loop_block()?;
+                StmtKind::For { var, lo, hi, invariants, body }
+            } else {
+                // `for x in xs` is an index loop with a hidden counter.
+                let list = self.name()?;
+                let (invariants, mut body) = self.loop_block()?;
+                let hidden = format!("${id}");
+                let index = self.mk(line, ExprKind::Var(hidden.clone()));
+                let value = self.mk(line, ExprKind::Index(list.clone(), Box::new(index)));
+                let bind = StmtKind::Assign { name: var, ann: None, value, fresh: true };
+                body.insert(0, Stmt { id: self.id(), line, kind: bind });
+                let lo = self.mk(line, ExprKind::Int(0));
+                let hi = self.mk(line, ExprKind::Len(list));
+                StmtKind::For { var: hidden, lo, hi, invariants, body }
+            }
         } else {
             let kind = self.simple()?;
             self.newline()?;
@@ -285,6 +337,16 @@ impl Parser {
             let call = self.call(line, name)?;
             return Ok(StmtKind::Call(call));
         }
+        if self.eat_sym(".") {
+            let field = self.name()?;
+            let op = self.assign_op()?;
+            let mut value = self.expr()?;
+            if let Some(op) = op {
+                let cur = self.mk(line, ExprKind::Field(name.clone(), field.clone()));
+                value = self.mk(line, ExprKind::Binary(op, Box::new(cur), Box::new(value)));
+            }
+            return Ok(StmtKind::FieldAssign { name, field, value });
+        }
         if self.eat_sym("[") {
             let index = self.expr()?;
             self.sym("]")?;
@@ -307,7 +369,7 @@ impl Parser {
             let cur = self.mk(line, ExprKind::Var(name.clone()));
             value = self.mk(line, ExprKind::Binary(op, Box::new(cur), Box::new(value)));
         }
-        Ok(StmtKind::Assign { name, ann, value })
+        Ok(StmtKind::Assign { name, ann, value, fresh: false })
     }
 
     fn assign_op(&mut self) -> R<Option<BinOp>> {
@@ -333,6 +395,7 @@ impl Parser {
                 ExprKind::Binary(*op, Box::new(self.renumber(a)), Box::new(self.renumber(b)))
             }
             ExprKind::Index(n, i) => ExprKind::Index(n.clone(), Box::new(self.renumber(i))),
+            ExprKind::ToFloat(a) => ExprKind::ToFloat(Box::new(self.renumber(a))),
             k => k.clone(),
         };
         self.mk(e.line, kind)
@@ -411,6 +474,7 @@ impl Parser {
                         (5, Tok::Sym("*")) => Mul,
                         (5, Tok::Sym("//")) => Div,
                         (5, Tok::Sym("%")) => Mod,
+                        (5, Tok::Sym("/")) => FDiv,
                         _ => return Ok(lhs),
                     };
                     self.bump();
@@ -469,18 +533,25 @@ impl Parser {
             self.bump();
             return Ok(self.mk(line, ExprKind::Int(v)));
         }
+        if let Tok::Float(v) = *self.peek() {
+            self.bump();
+            return Ok(self.mk(line, ExprKind::Float(v)));
+        }
+        if self.eat_kw("float") {
+            self.sym("(")?;
+            let e = self.expr()?;
+            self.sym(")")?;
+            return Ok(self.mk(line, ExprKind::ToFloat(Box::new(e))));
+        }
         if self.eat_kw("True") {
             return Ok(self.mk(line, ExprKind::Bool(true)));
         }
         if self.eat_kw("False") {
             return Ok(self.mk(line, ExprKind::Bool(false)));
         }
-        if self.eat_kw("result") {
-            return Ok(self.mk(line, ExprKind::Var("result".into())));
-        }
         if self.eat_kw("len") {
             self.sym("(")?;
-            let n = self.name()?;
+            let n = self.name_or_result()?;
             self.sym(")")?;
             return Ok(self.mk(line, ExprKind::Len(n)));
         }
@@ -504,7 +575,7 @@ impl Parser {
                 ExprKind::All { body: Box::new(body), var, lo: Box::new(lo), hi: Box::new(hi) },
             ));
         }
-        let name = self.name()?;
+        let name = self.name_or_result()?;
         if self.is_sym("(") {
             return self.call(line, name);
         }
@@ -513,14 +584,26 @@ impl Parser {
             self.sym("]")?;
             return Ok(self.mk(line, ExprKind::Index(name, Box::new(i))));
         }
+        if self.eat_sym(".") {
+            let field = self.name()?;
+            return Ok(self.mk(line, ExprKind::Field(name, field)));
+        }
         Ok(self.mk(line, ExprKind::Var(name)))
+    }
+
+    fn name_or_result(&mut self) -> R<String> {
+        if self.eat_kw("result") {
+            Ok("result".into())
+        } else {
+            self.name()
+        }
     }
 }
 
 pub fn has_call(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Call(..) => true,
-        ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::Zeros(a) | ExprKind::Index(_, a) => has_call(a),
+        ExprKind::Neg(a) | ExprKind::Not(a) | ExprKind::ToFloat(a) | ExprKind::Zeros(a) | ExprKind::Index(_, a) => has_call(a),
         ExprKind::Binary(_, a, b) => has_call(a) || has_call(b),
         ExprKind::ListLit(v) => v.iter().any(has_call),
         ExprKind::All { body, lo, hi, .. } => has_call(body) || has_call(lo) || has_call(hi),

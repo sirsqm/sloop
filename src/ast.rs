@@ -2,10 +2,28 @@
 //! which the verifier and code generator use to refer to the same place.
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Elem {
+    I64,
+    F64,
+}
+
+impl Elem {
+    pub fn ty(self) -> Type {
+        match self {
+            Elem::I64 => Type::I64,
+            Elem::F64 => Type::F64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Type {
     I64,
+    F64,
     Bool,
-    List,
+    List(Elem),
+    /// Index into `Program::structs`.
+    Struct(usize),
     Unit,
 }
 
@@ -13,8 +31,11 @@ impl Type {
     pub fn name(self) -> &'static str {
         match self {
             Type::I64 => "i64",
+            Type::F64 => "f64",
             Type::Bool => "bool",
-            Type::List => "list[i64]",
+            Type::List(Elem::I64) => "list[i64]",
+            Type::List(Elem::F64) => "list[f64]",
+            Type::Struct(_) => "struct",
             Type::Unit => "()",
         }
     }
@@ -27,6 +48,8 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    /// `/`, only for f64.
+    FDiv,
     Eq,
     Ne,
     Lt,
@@ -47,6 +70,10 @@ pub struct Expr {
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Int(i64),
+    Float(f64),
+    /// `float(i)`
+    ToFloat(Box<Expr>),
+    Field(String, String),
     Bool(bool),
     Var(String),
     Neg(Box<Expr>),
@@ -78,6 +105,13 @@ pub enum StmtKind {
     Assign {
         name: String,
         ann: Option<Type>,
+        value: Expr,
+        /// Must introduce a new name (element variable of `for x in xs`).
+        fresh: bool,
+    },
+    FieldAssign {
+        name: String,
+        field: String,
         value: Expr,
     },
     IndexAssign {
@@ -126,4 +160,16 @@ pub struct Function {
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
     pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDef {
+    pub line: usize,
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+}
+
+pub struct Program {
+    pub structs: Vec<StructDef>,
+    pub fns: Vec<Function>,
 }

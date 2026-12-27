@@ -5,10 +5,10 @@
 //! is either proven or checked at runtime.
 
 use crate::ast::*;
+use crate::check::Types;
+use crate::solver::Solver;
 use crate::Error;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
-use std::process::{Command, Stdio};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
@@ -34,14 +34,14 @@ pub struct Report {
 
 #[derive(Clone)]
 enum Val {
-    Scalar(String),
-    List { data: String, len: String },
+    Scalar(String, Type),
+    List { data: String, len: String, elem: Elem },
 }
 
 impl Val {
     fn scalar(&self) -> &str {
         match self {
-            Val::Scalar(s) => s,
+            Val::Scalar(s, _) => s,
             Val::List { .. } => unreachable!("ruled out by the type checker"),
         }
     }
@@ -65,7 +65,21 @@ fn in_i64(t: &str) -> String {
     format!("(and (<= {MIN} {t}) (<= {t} {MAX}))")
 }
 
+const FLOAT: &str = "(_ FloatingPoint 11 53)";
+
+/// Exact bit pattern, so that no rounding happens between source and solver.
+fn float(v: f64) -> String {
+    let b = v.to_bits();
+    format!("(fp #b{:01b} #b{:011b} #b{:052b})", b >> 63, (b >> 52) & 0x7ff, b & ((1 << 52) - 1))
+}
+
 struct Verifier<'a> {
+    structs: &'a [StructDef],
+    types: &'a Types,
+    solver: &'a mut Solver,
+    prelude: &'a str,
+    /// Off while assuming a callee's contract, which was checked in the callee.
+    check_wd: bool,
     fns: &'a HashMap<&'a str, &'a Function>,
     f: &'a Function,
     decls: Vec<String>,
@@ -76,11 +90,22 @@ struct Verifier<'a> {
     failed: HashSet<Key>,
 }
 
-pub fn verify(fns: &[Function]) -> R<Report> {
-    let map: HashMap<&str, &Function> = fns.iter().map(|f| (f.name.as_str(), f)).collect();
+pub fn verify(program: &Program, types: &Types, use_cache: bool) -> R<Report> {
+    let map: HashMap<&str, &Function> = program.fns.iter().map(|f| (f.name.as_str(), f)).collect();
+    let mut solver = Solver::new(use_cache);
+    let mut prelude = String::new();
+    for s in &program.structs {
+        let fields: Vec<String> = s.fields.iter().map(|(n, t)| format!("({}.{n} {})", s.name, sort_of(*t, &program.structs))).collect();
+        prelude.push_str(&format!("(declare-datatypes ((S_{0} 0)) (((mk-{0} {1}))))\n", s.name, fields.join(" ")));
+    }
     let mut total = Report::default();
-    for f in fns {
+    for f in &program.fns {
         let mut v = Verifier {
+            structs: &program.structs,
+            types,
+            solver: &mut solver,
+            prelude: &prelude,
+            check_wd: true,
             fns: &map,
             f,
             decls: Vec::new(),
@@ -98,31 +123,25 @@ pub fn verify(fns: &[Function]) -> R<Report> {
     Ok(total)
 }
 
-fn z3(query: &str) -> R<bool> {
-    let mut child = Command::new(std::env::var("SLOOP_Z3").unwrap_or_else(|_| "z3".into()))
-        .args(["-in", "-smt2", "-T:5"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::new(0, format!("could not start Z3 ({e}). Install z3 or use --no-verify.")))?;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(query.as_bytes())
-        .map_err(|e| Error::new(0, format!("Z3: {e}")))?;
-    let out = child.wait_with_output().map_err(|e| Error::new(0, format!("Z3: {e}")))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    if text.contains("(error") {
-        return Err(Error::new(0, format!("internal error in SMT query: {text}")));
+fn sort_of(t: Type, structs: &[StructDef]) -> String {
+    match t {
+        Type::I64 => "Int".into(),
+        Type::F64 => FLOAT.into(),
+        Type::Bool => "Bool".into(),
+        Type::Struct(i) => format!("S_{}", structs[i].name),
+        Type::List(e) => format!("(Array Int {})", sort_of(e.ty(), structs)),
+        Type::Unit => unreachable!(),
     }
-    // Only a clear "unsat" counts as a proof. "unknown" and timeouts do not.
-    Ok(text.lines().next() == Some("unsat"))
 }
 
 impl<'a> Verifier<'a> {
+    fn sort(&self, t: Type) -> String {
+        sort_of(t, self.structs)
+    }
+
     fn constant(&mut self, hint: &str, sort: &str) -> String {
         self.fresh += 1;
+        // `$` marks hidden loop counters, which are valid SMT symbol characters.
         let n = format!("{hint}!{}", self.fresh);
         self.decls.push(format!("(declare-const {n} {sort})"));
         n
@@ -135,31 +154,39 @@ impl<'a> Verifier<'a> {
     }
 
     fn fresh_scalar(&mut self, hint: &str, ty: Type) -> String {
-        if ty == Type::Bool {
-            self.constant(hint, "Bool")
-        } else {
-            let n = self.constant(hint, "Int");
+        let sort = self.sort(ty);
+        let n = self.constant(hint, &sort);
+        if ty == Type::I64 {
             self.assume.push(in_i64(&n));
-            n
+        }
+        n
+    }
+
+    fn fresh_list(&mut self, hint: &str, elem: Elem) -> Val {
+        let sort = self.sort(Type::List(elem));
+        let data = self.constant(hint, &sort);
+        let len = self.constant(&format!("{hint}_len"), "Int");
+        self.assume.push(format!("(<= 0 {len} 1152921504606846975)"));
+        Val::List { data, len, elem }
+    }
+
+    fn fresh_value(&mut self, hint: &str, ty: Type) -> Val {
+        match ty {
+            Type::List(e) => self.fresh_list(hint, e),
+            _ => Val::Scalar(self.fresh_scalar(hint, ty), ty),
         }
     }
 
-    fn fresh_list(&mut self, hint: &str) -> Val {
-        let data = self.constant(hint, "(Array Int Int)");
-        let len = self.constant(&format!("{hint}_len"), "Int");
-        self.assume.push(format!("(<= 0 {len} 1152921504606846975)"));
-        Val::List { data, len }
-    }
-
     fn prove(&mut self, goal: &str) -> R<bool> {
-        let mut q = self.decls.join("\n");
+        let mut q = self.prelude.to_string();
+        q.push_str(&self.decls.join("\n"));
         for a in &self.assume {
             q.push_str("\n(assert ");
             q.push_str(a);
             q.push(')');
         }
         q.push_str(&format!("\n(assert (not {goal}))\n(check-sat)\n"));
-        z3(&q)
+        self.solver.unsat(&q)
     }
 
     /// Obligation with a runtime check as fallback.
@@ -176,6 +203,9 @@ impl<'a> Verifier<'a> {
 
     /// Obligation without fallback: contracts themselves must be well-defined.
     fn must(&mut self, line: usize, goal: String, what: &str) -> R<()> {
+        if !self.check_wd {
+            return Ok(());
+        }
         if !self.prove(&goal)? {
             return Err(Error::new(line, format!("contract is not well-defined: {what}")));
         }
@@ -198,11 +228,7 @@ impl<'a> Verifier<'a> {
     fn function(&mut self) -> R<()> {
         let f = self.f;
         for p in &f.params {
-            let v = if p.ty == Type::List {
-                self.fresh_list(&p.name)
-            } else {
-                Val::Scalar(self.fresh_scalar(&p.name, p.ty))
-            };
+            let v = self.fresh_value(&p.name, p.ty);
             self.env.insert(p.name.clone(), v);
         }
         for r in &f.requires {
@@ -215,10 +241,10 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
-    fn ensures(&mut self, site: usize, line: usize, result: Option<String>) -> R<()> {
+    fn ensures(&mut self, site: usize, line: usize, result: Option<Val>) -> R<()> {
         let f = self.f;
         if let Some(r) = result {
-            self.env.insert("result".into(), Val::Scalar(r));
+            self.env.insert("result".into(), r);
         }
         for (k, e) in f.ensures.iter().enumerate() {
             let goal = self.expr(e, true)?;
@@ -241,46 +267,68 @@ impl<'a> Verifier<'a> {
         Ok(true)
     }
 
-    fn set_scalar(&mut self, name: &str, ty_bool: bool, term: &str) {
-        let sort = if ty_bool { "Bool" } else { "Int" };
-        let n = self.define(name, sort, term);
-        self.env.insert(name.to_string(), Val::Scalar(n));
+    fn set_scalar(&mut self, name: &str, ty: Type, term: &str) {
+        let sort = self.sort(ty);
+        let n = self.define(name, &sort, term);
+        self.env.insert(name.to_string(), Val::Scalar(n, ty));
     }
 
     fn stmt(&mut self, s: &Stmt) -> R<bool> {
         match &s.kind {
-            StmtKind::Assign { name, value, .. } => match &value.kind {
-                ExprKind::ListLit(items) => {
-                    let mut data = self.constant(name, "(Array Int Int)");
-                    for (i, it) in items.iter().enumerate() {
-                        let v = self.expr(it, false)?;
-                        data = self.define(name, "(Array Int Int)", &format!("(store {data} {i} {v})"));
+            StmtKind::Assign { name, value, .. } => {
+                let ty = self.types[&value.id];
+                match (&value.kind, ty) {
+                    (ExprKind::ListLit(items), Type::List(elem)) => {
+                        let sort = self.sort(ty);
+                        let mut data = self.constant(name, &sort);
+                        for (i, it) in items.iter().enumerate() {
+                            let v = self.expr(it, false)?;
+                            data = self.define(name, &sort, &format!("(store {data} {i} {v})"));
+                        }
+                        let len = items.len().to_string();
+                        self.env.insert(name.clone(), Val::List { data, len, elem });
                     }
-                    let len = items.len().to_string();
-                    self.env.insert(name.clone(), Val::List { data, len });
+                    (ExprKind::Zeros(n), Type::List(elem)) => {
+                        let n = self.expr(n, false)?;
+                        let goal = format!("(<= 0 {n} 1152921504606846975)");
+                        self.oblige((value.id, Kind::Size), value.line, goal, "list size is valid")?;
+                        let sort = self.sort(ty);
+                        let zero = if elem == Elem::F64 { float(0.0) } else { "0".into() };
+                        let data = self.define(name, &sort, &format!("((as const {sort}) {zero})"));
+                        let len = self.define(name, "Int", &n);
+                        self.env.insert(name.clone(), Val::List { data, len, elem });
+                    }
+                    (ExprKind::Call(f, args), Type::List(_)) => {
+                        let v = self.call(value, f, args)?;
+                        self.env.insert(name.clone(), v);
+                    }
+                    _ => {
+                        let t = self.expr(value, false)?;
+                        self.set_scalar(name, ty, &t);
+                    }
                 }
-                ExprKind::Zeros(n) => {
-                    let n = self.expr(n, false)?;
-                    let goal = format!("(<= 0 {n} 1152921504606846975)");
-                    self.oblige((value.id, Kind::Size), value.line, goal, "list size is valid")?;
-                    let data = self.define(name, "(Array Int Int)", "((as const (Array Int Int)) 0)");
-                    let len = self.define(name, "Int", &n);
-                    self.env.insert(name.clone(), Val::List { data, len });
-                }
-                _ => {
-                    let t = self.expr(value, false)?;
-                    let is_bool = is_bool(value, &self.env, self.fns, &self.decls, &t);
-                    self.set_scalar(name, is_bool, &t);
-                }
-            },
+            }
+            StmtKind::FieldAssign { name, field, value } => {
+                let v = self.expr(value, false)?;
+                let Val::Scalar(old, ty @ Type::Struct(i)) = self.env[name].clone() else { unreachable!() };
+                let def = &self.structs[i];
+                let parts: Vec<String> = def
+                    .fields
+                    .iter()
+                    .map(|(f, _)| if f == field { v.clone() } else { format!("({}.{f} {old})", def.name) })
+                    .collect();
+                let term = format!("(mk-{} {})", def.name, parts.join(" "));
+                self.set_scalar(name, ty, &term);
+            }
             StmtKind::IndexAssign { name, index, value } => {
                 let i = self.expr(index, false)?;
                 let v = self.expr(value, false)?;
-                let Val::List { data, len } = self.env[name].clone() else { unreachable!() };
+                let Val::List { data, len, elem } = self.env[name].clone() else { unreachable!() };
                 let goal = format!("(and (<= 0 {i}) (< {i} {len}))");
                 self.oblige((s.id, Kind::Bounds), s.line, goal, &format!("index into '{name}' is valid"))?;
-                let data = self.define(name, "(Array Int Int)", &format!("(store {data} {i} {v})"));
-                self.env.insert(name.clone(), Val::List { data, len });
+                let sort = self.sort(Type::List(elem));
+                let data = self.define(name, &sort, &format!("(store {data} {i} {v})"));
+                self.env.insert(name.clone(), Val::List { data, len, elem });
             }
             StmtKind::If { cond, then, els } => {
                 let c = self.expr(cond, false)?;
@@ -331,7 +379,7 @@ impl<'a> Verifier<'a> {
             StmtKind::For { var, lo, hi, invariants, body } => {
                 let lo = self.expr(lo, false)?;
                 let hi = self.expr(hi, false)?;
-                self.env.insert(var.clone(), Val::Scalar(lo.clone()));
+                self.env.insert(var.clone(), Val::Scalar(lo.clone(), Type::I64));
                 self.check_invariants(s, invariants, true)?;
                 self.havoc(body);
                 let head = self.env.clone();
@@ -339,24 +387,27 @@ impl<'a> Verifier<'a> {
 
                 let i = self.fresh_scalar(var, Type::I64);
                 self.assume.push(format!("(and (<= {lo} {i}) (< {i} {hi}))"));
-                self.env.insert(var.clone(), Val::Scalar(i.clone()));
+                self.env.insert(var.clone(), Val::Scalar(i.clone(), Type::I64));
                 self.assume_invariants(invariants)?;
                 if self.block(body)? {
                     let next = self.define(var, "Int", &format!("(+ {i} 1)"));
-                    self.env.insert(var.clone(), Val::Scalar(next));
+                    self.env.insert(var.clone(), Val::Scalar(next, Type::I64));
                     self.check_invariants(s, invariants, false)?;
                 }
                 self.assume.truncate(base);
                 self.env = head;
 
                 let end = self.define(var, "Int", &format!("(ite (<= {lo} {hi}) {hi} {lo})"));
-                self.env.insert(var.clone(), Val::Scalar(end));
+                self.env.insert(var.clone(), Val::Scalar(end, Type::I64));
                 self.assume_invariants(invariants)?;
                 self.env.remove(var);
             }
             StmtKind::Return(value) => {
                 let r = match value {
-                    Some(v) => Some(self.expr(v, false)?),
+                    Some(v) => Some(match (&v.kind, self.types[&v.id]) {
+                        (ExprKind::Var(n), Type::List(_)) => self.env[n].clone(),
+                        (_, t) => Val::Scalar(self.expr(v, false)?, t),
+                    }),
                     None => None,
                 };
                 self.ensures(s.id, s.line, r)?;
@@ -381,15 +432,14 @@ impl<'a> Verifier<'a> {
         for (name, a) in then_env {
             let Some(b) = else_env.get(&name) else { continue };
             match (&a, b) {
-                (Val::Scalar(a), Val::Scalar(b)) if a != b => {
-                    // read the sort from the declaration of the first version
-                    let sort = if self.decls.contains(&format!("(declare-const {a} Bool)")) { "Bool" } else { "Int" };
-                    let n = self.define(&name, sort, &format!("(ite {cond} {a} {b})"));
-                    self.env.insert(name, Val::Scalar(n));
+                (Val::Scalar(a, ty), Val::Scalar(b, _)) if a != b => {
+                    let term = format!("(ite {cond} {a} {b})");
+                    self.set_scalar(&name, *ty, &term);
                 }
-                (Val::List { data: a, len }, Val::List { data: b, .. }) if a != b => {
-                    let data = self.define(&name, "(Array Int Int)", &format!("(ite {cond} {a} {b})"));
-                    self.env.insert(name, Val::List { data, len: len.clone() });
+                (Val::List { data: a, len, elem }, Val::List { data: b, .. }) if a != b => {
+                    let sort = self.sort(Type::List(*elem));
+                    let data = self.define(&name, &sort, &format!("(ite {cond} {a} {b})"));
+                    self.env.insert(name, Val::List { data, len: len.clone(), elem: *elem });
                 }
                 _ => {}
             }
@@ -398,18 +448,18 @@ impl<'a> Verifier<'a> {
 
     /// Everything the loop body can change becomes unknown.
     fn havoc(&mut self, body: &[Stmt]) {
-        let mut names = HashSet::new();
+        let mut names = std::collections::BTreeSet::new();
         changed(body, self.fns, &mut names);
         for n in names {
             match self.env.get(&n).cloned() {
-                Some(Val::Scalar(old)) => {
-                    let is_bool = self.decls.contains(&format!("(declare-const {old} Bool)")) || old == "true" || old == "false";
-                    let v = self.fresh_scalar(&n, if is_bool { Type::Bool } else { Type::I64 });
-                    self.env.insert(n, Val::Scalar(v));
+                Some(Val::Scalar(_, ty)) => {
+                    let v = self.fresh_scalar(&n, ty);
+                    self.env.insert(n, Val::Scalar(v, ty));
                 }
-                Some(Val::List { len, .. }) => {
-                    let data = self.constant(&n, "(Array Int Int)");
-                    self.env.insert(n, Val::List { data, len });
+                Some(Val::List { len, elem, .. }) => {
+                    let sort = self.sort(Type::List(elem));
+                    let data = self.constant(&n, &sort);
+                    self.env.insert(n, Val::List { data, len, elem });
                 }
                 None => {} // created inside the body
             }
@@ -448,10 +498,33 @@ impl<'a> Verifier<'a> {
     fn expr(&mut self, e: &Expr, spec: bool) -> R<String> {
         Ok(match &e.kind {
             ExprKind::Int(v) => num(*v),
+            ExprKind::Float(v) => float(*v),
             ExprKind::Bool(b) => b.to_string(),
+            ExprKind::ToFloat(a) => {
+                let a = self.expr(a, spec)?;
+                format!("((_ to_fp 11 53) RNE (to_real {a}))")
+            }
             ExprKind::Var(n) => self.env[n].scalar().to_string(),
+            ExprKind::Field(n, field) => {
+                let Val::Scalar(v, Type::Struct(i)) = self.env[n].clone() else { unreachable!() };
+                let term = format!("({}.{field} {v})", self.structs[i].name);
+                if spec {
+                    term
+                } else {
+                    let ty = self.types[&e.id];
+                    let sort = self.sort(ty);
+                    let x = self.define("f", &sort, &term);
+                    if ty == Type::I64 {
+                        self.assume.push(in_i64(&x));
+                    }
+                    x
+                }
+            }
             ExprKind::Neg(a) => {
                 let a = self.expr(a, spec)?;
+                if self.types[&e.id] == Type::F64 {
+                    return Ok(format!("(fp.neg {a})"));
+                }
                 let t = format!("(- {a})");
                 if spec { t } else { self.overflow(e, t)? }
             }
@@ -466,10 +539,27 @@ impl<'a> Verifier<'a> {
                 let b = self.under(&guard, |v| v.expr(b, spec))?;
                 format!("({name} {a} {b})")
             }
-            ExprKind::Binary(op, a, b) => {
-                let a = self.expr(a, spec)?;
-                let b = self.expr(b, spec)?;
+            ExprKind::Binary(op, x, y) => {
+                let float_op = self.types[&x.id] == Type::F64;
+                let a = self.expr(x, spec)?;
+                let b = self.expr(y, spec)?;
                 use BinOp::*;
+                if float_op {
+                    let f = match op {
+                        Add => "fp.add RNE",
+                        Sub => "fp.sub RNE",
+                        Mul => "fp.mul RNE",
+                        FDiv => "fp.div RNE",
+                        Eq => "fp.eq",
+                        Ne => return Ok(format!("(not (fp.eq {a} {b}))")),
+                        Lt => "fp.lt",
+                        Le => "fp.leq",
+                        Gt => "fp.gt",
+                        Ge => "fp.geq",
+                        _ => unreachable!(),
+                    };
+                    return Ok(format!("({f} {a} {b})"));
+                }
                 match op {
                     Add | Sub | Mul => {
                         let s = match op {
@@ -504,28 +594,40 @@ impl<'a> Verifier<'a> {
                     Le => format!("(<= {a} {b})"),
                     Gt => format!("(> {a} {b})"),
                     Ge => format!("(>= {a} {b})"),
-                    And | Or => unreachable!(),
+                    And | Or | FDiv => unreachable!(),
                 }
             }
             ExprKind::Index(n, i) => {
                 let i = self.expr(i, spec)?;
-                let Val::List { data, len } = self.env[n].clone() else { unreachable!() };
+                let Val::List { data, len, elem } = self.env[n].clone() else { unreachable!() };
                 let goal = format!("(and (<= 0 {i}) (< {i} {len}))");
                 if spec {
                     self.must(e.line, goal, &format!("index into '{n}' may be out of bounds"))?;
                     format!("(select {data} {i})")
                 } else {
                     self.oblige((e.id, Kind::Bounds), e.line, goal, &format!("index into '{n}' is valid"))?;
-                    let v = self.define("x", "Int", &format!("(select {data} {i})"));
-                    self.assume.push(in_i64(&v));
+                    let sort = self.sort(elem.ty());
+                    let v = self.define("x", &sort, &format!("(select {data} {i})"));
+                    if elem == Elem::I64 {
+                        self.assume.push(in_i64(&v));
+                    }
                     v
                 }
             }
             ExprKind::Len(n) => match &self.env[n] {
                 Val::List { len, .. } => len.clone(),
-                Val::Scalar(_) => unreachable!(),
+                Val::Scalar(..) => unreachable!(),
             },
-            ExprKind::Call(name, args) => self.call(e, name, args)?,
+            ExprKind::Call(name, args) => match self.types[&e.id] {
+                Type::Struct(i) if !self.fns.contains_key(name.as_str()) => {
+                    let mut parts = Vec::new();
+                    for a in args {
+                        parts.push(self.expr(a, spec)?);
+                    }
+                    format!("(mk-{} {})", self.structs[i].name, parts.join(" "))
+                }
+                _ => self.call(e, name, args)?.scalar().to_string(),
+            },
             ExprKind::All { body, var, lo, hi } => {
                 let lo = self.expr(lo, true)?;
                 let hi = self.expr(hi, true)?;
@@ -536,7 +638,7 @@ impl<'a> Verifier<'a> {
                 let (n_decls, n_assume) = (self.decls.len(), self.assume.len());
                 self.decls.push(format!("(declare-const {q} Int)"));
                 self.assume.push(range.clone());
-                self.env.insert(var.clone(), Val::Scalar(q.clone()));
+                self.env.insert(var.clone(), Val::Scalar(q.clone(), Type::I64));
                 let body = self.expr(body, true);
                 self.env.remove(var);
                 self.decls.truncate(n_decls);
@@ -547,109 +649,60 @@ impl<'a> Verifier<'a> {
         })
     }
 
-    fn call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> R<String> {
+    fn call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> R<Val> {
         let callee: &Function = self.fns[name];
         let mut inner = Env::new();
         for (a, p) in args.iter().zip(&callee.params) {
-            let v = match &a.kind {
-                ExprKind::Var(n) if p.ty == Type::List => self.env[n].clone(),
-                _ => Val::Scalar(self.expr(a, false)?),
+            let v = match (&a.kind, p.ty) {
+                (ExprKind::Var(n), Type::List(_)) => self.env[n].clone(),
+                _ => Val::Scalar(self.expr(a, false)?, p.ty),
             };
             inner.insert(p.name.clone(), v);
         }
         let caller = std::mem::replace(&mut self.env, inner);
         for (k, r) in callee.requires.iter().enumerate() {
             // well-definedness is checked in the callee itself
-            let goal = self.spec_term(r)?;
+            self.check_wd = false;
+            let goal = self.expr(r, true)?;
+            self.check_wd = true;
             self.oblige((e.id, Kind::Requires(k)), e.line, goal, &format!("requires of '{name}' (line {})", r.line))?;
         }
         let mut inner = std::mem::replace(&mut self.env, caller);
         for (a, p) in args.iter().zip(&callee.params) {
             if p.mutable {
                 let ExprKind::Var(n) = &a.kind else { unreachable!() };
-                let Val::List { len, .. } = self.env[n].clone() else { unreachable!() };
-                let data = self.constant(n, "(Array Int Int)");
-                let v = Val::List { data, len };
+                let Val::List { len, elem, .. } = self.env[n].clone() else { unreachable!() };
+                let sort = self.sort(p.ty);
+                let data = self.constant(n, &sort);
+                let v = Val::List { data, len, elem };
                 self.env.insert(n.clone(), v.clone());
                 inner.insert(p.name.clone(), v);
             }
         }
         let result = if callee.ret == Type::Unit {
-            String::new()
+            Val::Scalar(String::new(), Type::Unit)
         } else {
-            self.fresh_scalar("r", callee.ret)
+            self.fresh_value("r", callee.ret)
         };
-        inner.insert("result".into(), Val::Scalar(result.clone()));
+        inner.insert("result".into(), result.clone());
         let caller = std::mem::replace(&mut self.env, inner);
         for post in &callee.ensures {
-            let t = self.spec_term(post)?;
+            self.check_wd = false;
+            let t = self.expr(post, true)?;
+            self.check_wd = true;
             self.assume.push(t);
         }
         self.env = caller;
         Ok(result)
     }
-
-    /// Term of a callee contract, without rechecking its well-definedness.
-    fn spec_term(&mut self, e: &Expr) -> R<String> {
-        Ok(match &e.kind {
-            ExprKind::Index(n, i) => {
-                let i = self.spec_term(i)?;
-                let Val::List { data, .. } = &self.env[n] else { unreachable!() };
-                format!("(select {data} {i})")
-            }
-            ExprKind::Neg(a) => format!("(- {})", self.spec_term(a)?),
-            ExprKind::Not(a) => format!("(not {})", self.spec_term(a)?),
-            ExprKind::Binary(op, a, b) => {
-                let a = self.spec_term(a)?;
-                let b = self.spec_term(b)?;
-                use BinOp::*;
-                let q = format!("(ite (> {b} 0) (div {a} {b}) (div (- {a}) (- {b})))");
-                match op {
-                    Add => format!("(+ {a} {b})"),
-                    Sub => format!("(- {a} {b})"),
-                    Mul => format!("(* {a} {b})"),
-                    Div => q,
-                    Mod => format!("(- {a} (* {b} {q}))"),
-                    Eq => format!("(= {a} {b})"),
-                    Ne => format!("(not (= {a} {b}))"),
-                    Lt => format!("(< {a} {b})"),
-                    Le => format!("(<= {a} {b})"),
-                    Gt => format!("(> {a} {b})"),
-                    Ge => format!("(>= {a} {b})"),
-                    And => format!("(and {a} {b})"),
-                    Or => format!("(or {a} {b})"),
-                }
-            }
-            ExprKind::All { body, var, lo, hi } => {
-                let lo = self.spec_term(lo)?;
-                let hi = self.spec_term(hi)?;
-                self.fresh += 1;
-                let q = format!("{var}!q{}", self.fresh);
-                self.env.insert(var.clone(), Val::Scalar(q.clone()));
-                let body = self.spec_term(body);
-                self.env.remove(var);
-                format!("(forall (({q} Int)) (=> (and (<= {lo} {q}) (< {q} {hi})) {}))", body?)
-            }
-            _ => self.expr(e, true)?,
-        })
-    }
-}
-
-fn is_bool(e: &Expr, _env: &Env, fns: &HashMap<&str, &Function>, decls: &[String], term: &str) -> bool {
-    match &e.kind {
-        ExprKind::Bool(_) | ExprKind::Not(_) => true,
-        ExprKind::Binary(op, ..) => !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod),
-        ExprKind::Call(n, _) => fns[n.as_str()].ret == Type::Bool,
-        ExprKind::Var(_) => decls.contains(&format!("(declare-const {term} Bool)")) || term == "true" || term == "false",
-        _ => false,
-    }
 }
 
 /// Names whose value may change in these statements.
-fn changed(stmts: &[Stmt], fns: &HashMap<&str, &Function>, out: &mut HashSet<String>) {
-    fn calls(e: &Expr, fns: &HashMap<&str, &Function>, out: &mut HashSet<String>) {
+fn changed(stmts: &[Stmt], fns: &HashMap<&str, &Function>, out: &mut std::collections::BTreeSet<String>) {
+    fn calls(e: &Expr, fns: &HashMap<&str, &Function>, out: &mut std::collections::BTreeSet<String>) {
         if let ExprKind::Call(n, args) = &e.kind {
-            for (a, p) in args.iter().zip(&fns[n.as_str()].params) {
+            // Struct constructors are not functions and change nothing.
+            for (a, p) in args.iter().zip(fns.get(n.as_str()).map_or(&[][..], |f| &f.params)) {
                 if let (true, ExprKind::Var(v)) = (p.mutable, &a.kind) {
                     out.insert(v.clone());
                 }
@@ -662,7 +715,7 @@ fn changed(stmts: &[Stmt], fns: &HashMap<&str, &Function>, out: &mut HashSet<Str
                 out.insert(name.clone());
                 calls(value, fns, out);
             }
-            StmtKind::IndexAssign { name, .. } => {
+            StmtKind::IndexAssign { name, .. } | StmtKind::FieldAssign { name, .. } => {
                 out.insert(name.clone());
             }
             StmtKind::Call(c) => calls(c, fns, out),

@@ -118,3 +118,47 @@ fn static_errors() {
     rejects("missing_return", "fn f(a: i64) -> i64:\n    if a > 0:\n        return 1\n", "on every path");
     rejects("bad_spec", "fn f(xs: list[i64]):\n    requires xs[0] > 0\n    return\n", "well-defined");
 }
+
+#[test]
+fn floats() {
+    prints(
+        "float_basics",
+        &main_with("x = 1.5\ny = float(3)\nprint(x * y / 2.0)\nassert x + x == 3.0\nprint(0.1 + 0.2 == 0.3)\nprint(1e3)"),
+        "2.25\nFalse\n1000\n",
+    );
+    // NaN is not equal to itself; the verifier must know that.
+    traps("nan", &main_with("z = 0.0\nn = z / z\nassert n == n"));
+    traps("rounding", &main_with("assert 0.1 + 0.2 == 0.3"));
+    traps("negative_zero", &main_with("z = -0.0\nassert 1.0 / z > 0.0"));
+}
+
+#[test]
+fn structs() {
+    let decl = "struct P:\n    x: i64\n    w: f64\n";
+    prints(
+        "struct_basics",
+        &format!("{decl}fn moved(p: P) -> P:\n    requires 0 <= p.x < 100\n    ensures result.x == p.x + 1\n    return P(p.x + 1, p.w)\n{}", main_with("a = P(1, 0.5)\nb = moved(a)\nb.x += 10\nprint(a.x)\nprint(b.x)\nprint(b.w)\nassert b.x == 12")),
+        "1\n12\n0.5\n",
+    );
+    traps("struct_stale", &format!("{decl}{}", main_with("a = P(1, 0.5)\na.x = 2\nassert a.x == 1")));
+    traps("struct_copy", &format!("{decl}{}", main_with("a = P(1, 0.5)\nb = a\nb.x = 2\nassert a.x == 2")));
+    traps("struct_loop", &format!("{decl}{}", main_with("a = P(0, 0.5)\nfor i in range(3):\n    a.x += 1\nassert a.x == 0")));
+    traps("struct_overflow", &format!("{decl}fn f(p: P) -> i64:\n    return p.x + 1\n{}", main_with("print(f(P(9223372036854775807, 0.0)))")));
+}
+
+#[test]
+fn for_each_and_returned_lists() {
+    let make = "fn make(n: i64) -> list[i64]:\n    requires 0 <= n <= 1000\n    ensures len(result) == n\n    ensures all(result[k] == k for k in range(len(result)))\n    xs = zeros(n)\n    for i in range(n):\n        invariant all(xs[k] == k for k in range(i))\n        xs[i] = i\n    return xs\n";
+    prints(
+        "returned",
+        &format!("{make}{}", main_with("a = make(5)\nassert a[4] == 4\nbest = 0\nfor x in a:\n    if x > best:\n        best = x\nprint(best)\nf: list[f64] = [1.5, 2.5]\ns = 0.0\nfor v in f:\n    s += v\nprint(s)")),
+        "4\n4\n",
+    );
+    traps("returned_bounds", &format!("{make}{}", main_with("a = make(5)\nprint(a[5])")));
+    traps("returned_contract", "fn one() -> list[i64]:\n    ensures len(result) == 2\n    xs = [1]\n    return xs\nfn main() uses io:\n    a = one()\n");
+    traps("each_stale", &main_with("xs = [1, 2]\nlast = 0\nfor x in xs:\n    last = x\nassert last == 0"));
+    rejects("return_param", "fn f(xs: list[i64]) -> list[i64]:\n    return xs\n", "created in this function");
+    rejects("discard", "fn f() -> list[i64]:\n    a = [1]\n    return a\nfn g():\n    f()\n", "assigned to a new name");
+    rejects("shadow", "fn f(xs: list[i64]):\n    x = 1\n    for x in xs:\n        return\n", "already in use");
+    rejects("int_float", "fn f() -> f64:\n    return 1 + 1.0\n", "expected i64");
+}

@@ -3,6 +3,7 @@
 #[derive(Clone, PartialEq, Debug)]
 pub enum Tok {
     Int(i64),
+    Float(f64),
     Ident(String),
     Sym(&'static str),
     Newline,
@@ -13,7 +14,7 @@ pub enum Tok {
 
 const SYMBOLS: &[&str] = &[
     "->", "==", "!=", "<=", ">=", "+=", "-=", "*=", "//", "(", ")", "[", "]", ",", ":", "+", "-",
-    "*", "%", "=", "<", ">",
+    "*", "%", "=", "<", ">", "/", ".",
 ];
 
 pub fn lex(src: &str) -> Result<Vec<(Tok, usize)>, (usize, String)> {
@@ -50,14 +51,33 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, usize)>, (usize, String)> {
             if c.is_whitespace() {
                 rest = &rest[c.len_utf8()..];
             } else if c.is_ascii_digit() {
-                let end = rest
-                    .find(|c: char| !(c.is_ascii_digit() || c == '_'))
-                    .unwrap_or(rest.len());
+                let digits = |from: usize| {
+                    rest[from..]
+                        .find(|c: char| !(c.is_ascii_digit() || c == '_'))
+                        .map_or(rest.len(), |n| from + n)
+                };
+                let mut end = digits(0);
+                let mut float = false;
+                let b = rest.as_bytes();
+                if b.get(end) == Some(&b'.') && b.get(end + 1).is_some_and(u8::is_ascii_digit) {
+                    float = true;
+                    end = digits(end + 1);
+                }
+                if matches!(b.get(end), Some(b'e' | b'E')) {
+                    let sign = usize::from(matches!(b.get(end + 1), Some(b'+' | b'-')));
+                    if b.get(end + 1 + sign).is_some_and(u8::is_ascii_digit) {
+                        float = true;
+                        end = digits(end + 1 + sign);
+                    }
+                }
                 let text = rest[..end].replace('_', "");
-                let v = text
-                    .parse()
-                    .map_err(|_| (line_no, format!("number {text} does not fit in i64")))?;
-                out.push((Tok::Int(v), line_no));
+                let tok = if float {
+                    text.parse().ok().filter(|v: &f64| v.is_finite()).map(Tok::Float)
+                } else {
+                    text.parse().ok().map(Tok::Int)
+                };
+                let tok = tok.ok_or_else(|| (line_no, format!("number {text} is out of range")))?;
+                out.push((tok, line_no));
                 rest = &rest[end..];
             } else if c.is_ascii_alphabetic() || c == '_' {
                 let end = rest

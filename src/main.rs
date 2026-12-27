@@ -3,6 +3,7 @@ mod check;
 mod codegen;
 mod lexer;
 mod parser;
+mod solver;
 mod verify;
 
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ impl Error {
     }
 }
 
-const USAGE: &str = "Sloop 0.1
+const USAGE: &str = "Sloop 0.2
 
   sloop check <file.sloop>              check types, effects and contracts
   sloop run   <file.sloop>              compile and run
@@ -30,7 +31,8 @@ Options:
   --strict      error if something cannot be proven
   --no-verify   do not prove, check everything at runtime
   --emit-llvm   print LLVM IR
-  --json        messages as JSON (for AI tools)";
+  --json        messages as JSON (for AI tools)
+  --no-cache    do not reuse earlier proofs";
 
 #[derive(Default)]
 struct Opts {
@@ -39,6 +41,7 @@ struct Opts {
     no_verify: bool,
     emit_llvm: bool,
     json: bool,
+    no_cache: bool,
     out: Option<PathBuf>,
 }
 
@@ -73,12 +76,12 @@ fn compile(path: &str, o: &Opts) -> Result<String, ()> {
     let fail = |e: Error| say(o, "error", path, e.line, &e.msg);
     let src = std::fs::read_to_string(path).map_err(|e| fail(Error::new(0, e.to_string())))?;
     let toks = lexer::lex(&src).map_err(|(l, m)| fail(Error::new(l, m)))?;
-    let fns = parser::Parser::new(toks).program().map_err(fail)?;
-    check::check(&fns).map_err(fail)?;
+    let program = parser::Parser::new(toks).program().map_err(fail)?;
+    let types = check::check(&program).map_err(fail)?;
     let report = if o.no_verify {
         verify::Report::default()
     } else {
-        verify::verify(&fns).map_err(fail)?
+        verify::verify(&program, &types, !o.no_cache).map_err(fail)?
     };
     if !o.no_verify {
         let level = if o.strict { "error" } else { "warning" };
@@ -91,7 +94,7 @@ fn compile(path: &str, o: &Opts) -> Result<String, ()> {
             return Err(());
         }
     }
-    Ok(codegen::emit(&fns, &report.proven))
+    Ok(codegen::emit(&program, &types, &report.proven))
 }
 
 fn clang(ir: &str, out: &Path, o: &Opts) -> Result<(), ()> {
@@ -130,6 +133,7 @@ fn run() -> Result<u8, ()> {
             "--no-verify" => o.no_verify = true,
             "--emit-llvm" => o.emit_llvm = true,
             "--json" => o.json = true,
+            "--no-cache" => o.no_cache = true,
             "-o" => o.out = args.next().map(PathBuf::from),
             _ => pos.push(a),
         }

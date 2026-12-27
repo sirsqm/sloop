@@ -2,6 +2,7 @@
 //! on to LLVM as `nsw` / `inbounds`.
 
 use crate::ast::*;
+use crate::check::Types;
 use crate::verify::{Key, Kind};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -10,10 +11,12 @@ use std::fmt::Write;
 enum Slot {
     /// Pointer to a stack slot of this type.
     Scalar(String, Type),
-    List { ptr: String, len: String },
+    List { ptr: String, len: String, elem: Elem },
 }
 
 struct Gen<'a> {
+    structs: &'a [StructDef],
+    types: &'a Types,
     fns: &'a HashMap<&'a str, &'a Function>,
     proven: &'a HashSet<Key>,
     f: &'a Function,
@@ -25,21 +28,38 @@ struct Gen<'a> {
     heap: Vec<String>,
 }
 
-fn llty(t: Type) -> &'static str {
-    match t {
-        Type::I64 => "i64",
-        Type::Bool => "i1",
-        Type::Unit => "void",
-        Type::List => "ptr",
+fn elem_ty(e: Elem) -> &'static str {
+    match e {
+        Elem::I64 => "i64",
+        Elem::F64 => "double",
     }
 }
 
-pub fn emit(fns: &[Function], proven: &HashSet<Key>) -> String {
+fn llty_of(t: Type, structs: &[StructDef]) -> String {
+    match t {
+        Type::I64 => "i64".into(),
+        Type::F64 => "double".into(),
+        Type::Bool => "i1".into(),
+        Type::Unit => "void".into(),
+        Type::List(_) => "{ptr, i64}".into(),
+        Type::Struct(i) => format!("%s.{}", structs[i].name),
+    }
+}
+
+/// Floating point constants are written as their exact bit pattern.
+fn float(v: f64) -> String {
+    format!("0x{:016X}", v.to_bits())
+}
+
+pub fn emit(program: &Program, types: &Types, proven: &HashSet<Key>) -> String {
+    let fns = &program.fns;
     let map: HashMap<&str, &Function> = fns.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut strings = Vec::new();
     let mut body = String::new();
     for f in fns {
         let mut g = Gen {
+            structs: &program.structs,
+            types,
             fns: &map,
             proven,
             f,
@@ -65,6 +85,8 @@ pub fn emit(fns: &[Function], proven: &HashSet<Key>) -> String {
          declare {i128, i1} @llvm.ssub.with.overflow.i128(i128, i128)\n\
          declare {i128, i1} @llvm.smul.with.overflow.i128(i128, i128)\n\
          @.int = private constant [6 x i8] c\"%lld\\0A\\00\"\n\
+         declare double @llvm.fabs.f64(double)\n\
+         @.float = private constant [7 x i8] c\"%.15g\\0A\\00\"\n\
          @.str = private constant [4 x i8] c\"%s\\0A\\00\"\n\
          @.true = private constant [5 x i8] c\"True\\00\"\n\
          @.false = private constant [6 x i8] c\"False\\00\"\n\
@@ -74,6 +96,10 @@ pub fn emit(fns: &[Function], proven: &HashSet<Key>) -> String {
          \x20 unreachable\n\
          }\n",
     );
+    for s in &program.structs {
+        let fields: Vec<String> = s.fields.iter().map(|(_, t)| llty_of(*t, &program.structs)).collect();
+        writeln!(m, "%s.{} = type {{ {} }}", s.name, fields.join(", ")).unwrap();
+    }
     for (i, s) in strings.iter().enumerate() {
         // encode messages byte by byte so quotes and non-ASCII are safe
         let mut enc = String::new();
@@ -94,6 +120,12 @@ pub fn emit(fns: &[Function], proven: &HashSet<Key>) -> String {
 }
 
 impl<'a> Gen<'a> {
+    fn llty(&self, t: Type) -> String {
+        llty_of(t, self.structs)
+    }
+    fn type_of(&self, e: &Expr) -> Type {
+        self.types[&e.id]
+    }
     fn tmp(&mut self) -> String {
         self.n += 1;
         format!("%t{}", self.n)
@@ -151,15 +183,15 @@ impl<'a> Gen<'a> {
         let f = self.f;
         let mut params = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
-            if p.ty == Type::List {
+            if let Type::List(elem) = p.ty {
                 // no aliasing: the checker guarantees it in Sloop, C callers must respect it
                 let ro = if p.mutable { "" } else { " readonly" };
                 params.push(format!("ptr noalias{ro} %p{i}, i64 %n{i}"));
-                self.env.insert(p.name.clone(), Slot::List { ptr: format!("%p{i}"), len: format!("%n{i}") });
+                self.env.insert(p.name.clone(), Slot::List { ptr: format!("%p{i}"), len: format!("%n{i}"), elem });
             } else {
-                let ty = llty(p.ty);
+                let ty = self.llty(p.ty);
                 params.push(format!("{ty} %p{i}"));
-                let a = self.alloca(ty);
+                let a = self.alloca(&ty);
                 self.line(format!("store {ty} %p{i}, ptr {a}"));
                 self.env.insert(p.name.clone(), Slot::Scalar(a, p.ty));
             }
@@ -170,7 +202,7 @@ impl<'a> Gen<'a> {
         writeln!(
             module,
             "define {} @sl_{}({}) {{\nentry:\n{}{}}}",
-            llty(f.ret),
+            self.llty(f.ret),
             f.name,
             params.join(", "),
             self.allocas,
@@ -180,13 +212,26 @@ impl<'a> Gen<'a> {
     }
 
     /// Check ensures, free lists, return.
-    fn finish(&mut self, site: usize, line: usize, result: Option<String>) {
+    fn finish(&mut self, site: usize, line: usize, result: Option<&Expr>) {
         let f = self.f;
-        if let Some(r) = &result {
-            let ty = llty(f.ret);
-            let a = self.alloca(ty);
-            self.line(format!("store {ty} {r}, ptr {a}"));
-            self.env.insert("result".into(), Slot::Scalar(a, f.ret));
+        let ret = self.llty(f.ret);
+        let mut value = None;
+        let mut keep = None;
+        if let Some(e) = result {
+            if let (ExprKind::Var(n), Type::List(_)) = (&e.kind, f.ret) {
+                let slot = self.env[n].clone();
+                let Slot::List { ptr, len, .. } = &slot else { unreachable!() };
+                let a = self.val(format!("insertvalue {ret} undef, ptr {ptr}, 0"));
+                value = Some(self.val(format!("insertvalue {ret} {a}, i64 {len}, 1")));
+                keep = Some(ptr.clone());
+                self.env.insert("result".into(), slot);
+            } else {
+                let r = self.expr(e);
+                let a = self.alloca(&ret);
+                self.line(format!("store {ret} {r}, ptr {a}"));
+                self.env.insert("result".into(), Slot::Scalar(a, f.ret));
+                value = Some(r);
+            }
         }
         for (k, e) in f.ensures.iter().enumerate() {
             if !self.is_proven(site, Kind::Ensures(k)) {
@@ -196,10 +241,12 @@ impl<'a> Gen<'a> {
         }
         self.env.remove("result");
         for p in self.heap.clone() {
-            self.line(format!("call void @free(ptr {p})"));
+            if Some(&p) != keep.as_ref() {
+                self.line(format!("call void @free(ptr {p})"));
+            }
         }
-        match result {
-            Some(r) => self.line(format!("ret {} {r}", llty(f.ret))),
+        match value {
+            Some(r) => self.line(format!("ret {ret} {r}")),
             None => self.line("ret void"),
         }
     }
@@ -217,8 +264,9 @@ impl<'a> Gen<'a> {
         falls
     }
 
-    fn element(&mut self, name: &str, idx: &str, id: usize, line: usize) -> String {
-        let Slot::List { ptr, len } = self.env[name].clone() else { unreachable!() };
+    /// Address and element type of `name[idx]`.
+    fn element(&mut self, name: &str, idx: &str, id: usize, line: usize) -> (String, &'static str) {
+        let Slot::List { ptr, len, elem } = self.env[name].clone() else { unreachable!() };
         let inb = if self.is_proven(id, Kind::Bounds) {
             "inbounds "
         } else {
@@ -227,7 +275,8 @@ impl<'a> Gen<'a> {
             self.guard(&ok, line, "index check");
             ""
         };
-        self.val(format!("getelementptr {inb}i64, ptr {ptr}, i64 {idx}"))
+        let ty = elem_ty(elem);
+        (self.val(format!("getelementptr {inb}{ty}, ptr {ptr}, i64 {idx}")), ty)
     }
 
     fn invariants(&mut self, s: &Stmt, invariants: &[Expr], entry: bool) {
@@ -242,43 +291,63 @@ impl<'a> Gen<'a> {
 
     fn stmt(&mut self, s: &Stmt) -> bool {
         match &s.kind {
-            StmtKind::Assign { name, value, .. } => match &value.kind {
-                ExprKind::ListLit(items) => {
-                    let vals: Vec<String> = items.iter().map(|i| self.expr(i)).collect();
-                    let len = vals.len().to_string();
-                    let ptr = self.new_list(name, &len, value.line);
-                    for (i, v) in vals.iter().enumerate() {
-                        let p = self.val(format!("getelementptr inbounds i64, ptr {ptr}, i64 {i}"));
-                        self.line(format!("store i64 {v}, ptr {p}"));
-                    }
-                }
-                ExprKind::Zeros(n) => {
-                    let len = self.expr(n);
-                    if !self.is_proven(value.id, Kind::Size) {
-                        let ok = self.val(format!("icmp ult i64 {len}, 1152921504606846976"));
-                        self.guard(&ok, value.line, "list size");
-                    }
-                    self.new_list(name, &len, value.line);
-                }
-                _ => {
-                    let v = self.expr(value);
-                    let (slot, ty) = match self.env.get(name) {
-                        Some(Slot::Scalar(a, t)) => (a.clone(), *t),
-                        _ => {
-                            let t = self.type_of(value);
-                            let a = self.alloca(llty(t));
-                            self.env.insert(name.clone(), Slot::Scalar(a.clone(), t));
-                            (a, t)
+            StmtKind::Assign { name, value, .. } => {
+                let ty = self.type_of(value);
+                match (&value.kind, ty) {
+                    (ExprKind::ListLit(items), Type::List(elem)) => {
+                        let vals: Vec<String> = items.iter().map(|i| self.expr(i)).collect();
+                        let len = vals.len().to_string();
+                        let ptr = self.new_list(name, &len, elem, value.line);
+                        let et = elem_ty(elem);
+                        for (i, v) in vals.iter().enumerate() {
+                            let p = self.val(format!("getelementptr inbounds {et}, ptr {ptr}, i64 {i}"));
+                            self.line(format!("store {et} {v}, ptr {p}"));
                         }
-                    };
-                    self.line(format!("store {} {v}, ptr {slot}", llty(ty)));
+                    }
+                    (ExprKind::Zeros(n), Type::List(elem)) => {
+                        let len = self.expr(n);
+                        if !self.is_proven(value.id, Kind::Size) {
+                            let ok = self.val(format!("icmp ult i64 {len}, 1152921504606846976"));
+                            self.guard(&ok, value.line, "list size");
+                        }
+                        self.new_list(name, &len, elem, value.line);
+                    }
+                    (_, Type::List(elem)) => {
+                        let v = self.expr(value);
+                        let ptr = self.val(format!("extractvalue {{ptr, i64}} {v}, 0"));
+                        let len = self.val(format!("extractvalue {{ptr, i64}} {v}, 1"));
+                        self.heap.push(ptr.clone());
+                        self.env.insert(name.clone(), Slot::List { ptr, len, elem });
+                    }
+                    _ => {
+                        let v = self.expr(value);
+                        let slot = match self.env.get(name) {
+                            Some(Slot::Scalar(a, _)) => a.clone(),
+                            _ => {
+                                let a = self.alloca(&self.llty(ty));
+                                self.env.insert(name.clone(), Slot::Scalar(a.clone(), ty));
+                                a
+                            }
+                        };
+                        self.line(format!("store {} {v}, ptr {slot}", self.llty(ty)));
+                    }
                 }
-            },
+            }
+            StmtKind::FieldAssign { name, field, value } => {
+                let v = self.expr(value);
+                let Slot::Scalar(slot, ty @ Type::Struct(i)) = self.env[name].clone() else { unreachable!() };
+                let k = self.structs[i].fields.iter().position(|(f, _)| f == field).unwrap();
+                let st = self.llty(ty);
+                let ft = self.llty(self.structs[i].fields[k].1);
+                let old = self.val(format!("load {st}, ptr {slot}"));
+                let new = self.val(format!("insertvalue {st} {old}, {ft} {v}, {k}"));
+                self.line(format!("store {st} {new}, ptr {slot}"));
+            }
             StmtKind::IndexAssign { name, index, value } => {
                 let i = self.expr(index);
                 let v = self.expr(value);
-                let p = self.element(name, &i, s.id, s.line);
-                self.line(format!("store i64 {v}, ptr {p}"));
+                let (p, ty) = self.element(name, &i, s.id, s.line);
+                self.line(format!("store {ty} {v}, ptr {p}"));
             }
             StmtKind::If { cond, then, els } => {
                 let c = self.expr(cond);
@@ -338,8 +407,7 @@ impl<'a> Gen<'a> {
                 self.env.remove(var);
             }
             StmtKind::Return(value) => {
-                let r = value.as_ref().map(|v| self.expr(v));
-                self.finish(s.id, s.line, r);
+                self.finish(s.id, s.line, value.as_ref());
                 return false;
             }
             StmtKind::Assert(e) => {
@@ -350,7 +418,9 @@ impl<'a> Gen<'a> {
             }
             StmtKind::Print(e) => {
                 let v = self.expr(e);
-                if self.type_of(e) == Type::Bool {
+                if self.type_of(e) == Type::F64 {
+                    self.val(format!("call i32 (ptr, ...) @printf(ptr @.float, double {v})"));
+                } else if self.type_of(e) == Type::Bool {
                     let p = self.val(format!("select i1 {v}, ptr @.true, ptr @.false"));
                     self.val(format!("call i32 (ptr, ...) @printf(ptr @.str, ptr {p})"));
                 } else {
@@ -364,7 +434,7 @@ impl<'a> Gen<'a> {
         true
     }
 
-    fn new_list(&mut self, name: &str, len: &str, line: usize) -> String {
+    fn new_list(&mut self, name: &str, len: &str, elem: Elem, line: usize) -> String {
         // calloc(0) may return NULL, so allocate at least one element
         let empty = self.val(format!("icmp eq i64 {len}, 0"));
         let n = self.val(format!("select i1 {empty}, i64 1, i64 {len}"));
@@ -372,29 +442,13 @@ impl<'a> Gen<'a> {
         let ok = self.val(format!("icmp ne ptr {ptr}, null"));
         self.guard(&ok, line, "memory allocation");
         self.heap.push(ptr.clone());
-        self.env.insert(name.to_string(), Slot::List { ptr: ptr.clone(), len: len.to_string() });
+        self.env.insert(name.to_string(), Slot::List { ptr: ptr.clone(), len: len.to_string(), elem });
         ptr
-    }
-
-    fn type_of(&self, e: &Expr) -> Type {
-        match &e.kind {
-            ExprKind::Bool(_) | ExprKind::Not(_) | ExprKind::All { .. } => Type::Bool,
-            ExprKind::Binary(op, ..) => match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => Type::I64,
-                _ => Type::Bool,
-            },
-            ExprKind::Var(n) => match &self.env[n] {
-                Slot::Scalar(_, t) => *t,
-                Slot::List { .. } => Type::List,
-            },
-            ExprKind::Call(n, _) => self.fns[n.as_str()].ret,
-            _ => Type::I64,
-        }
     }
 
     fn load(&mut self, name: &str) -> String {
         let Slot::Scalar(a, t) = self.env[name].clone() else { unreachable!() };
-        self.val(format!("load {}, ptr {a}", llty(t)))
+        self.val(format!("load {}, ptr {a}", self.llty(t)))
     }
 
     fn expr(&mut self, e: &Expr) -> String {
@@ -402,9 +456,17 @@ impl<'a> Gen<'a> {
             ExprKind::Int(v) => v.to_string(),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Var(n) => self.load(n),
+            ExprKind::Float(v) => float(*v),
+            ExprKind::ToFloat(a) => {
+                let a = self.expr(a);
+                self.val(format!("sitofp i64 {a} to double"))
+            }
+            ExprKind::Field(n, field) => self.field(n, field),
             ExprKind::Neg(a) => {
                 let a = self.expr(a);
-                if self.is_proven(e.id, Kind::Overflow) {
+                if self.type_of(e) == Type::F64 {
+                    self.val(format!("fneg double {a}"))
+                } else if self.is_proven(e.id, Kind::Overflow) {
                     self.val(format!("sub nsw i64 0, {a}"))
                 } else {
                     self.checked("i64", "sub", "0", &a, e.line)
@@ -416,10 +478,14 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => self.short_circuit(*op, a, b, false),
             ExprKind::Binary(op, a, b) => {
-                let ty = llty(self.type_of(a));
+                let t = self.type_of(a);
+                let ty = self.llty(t);
                 let a = self.expr(a);
                 let b = self.expr(b);
                 use BinOp::*;
+                if t == Type::F64 {
+                    return self.float_op(*op, &a, &b);
+                }
                 match op {
                     Add | Sub | Mul => {
                         let name = match op {
@@ -454,13 +520,13 @@ impl<'a> Gen<'a> {
                             self.floor_mod("i64", &a, &safe)
                         }
                     }
-                    _ => self.compare(*op, ty, &a, &b),
+                    _ => self.compare(*op, &ty, &a, &b),
                 }
             }
             ExprKind::Index(n, i) => {
                 let i = self.expr(i);
-                let p = self.element(n, &i, e.id, e.line);
-                self.val(format!("load i64, ptr {p}"))
+                let (p, ty) = self.element(n, &i, e.id, e.line);
+                self.val(format!("load {ty}, ptr {p}"))
             }
             ExprKind::Len(n) => match &self.env[n] {
                 Slot::List { len, .. } => len.clone(),
@@ -469,6 +535,30 @@ impl<'a> Gen<'a> {
             ExprKind::Call(name, args) => self.call(e, name, args),
             _ => unreachable!("ruled out by the type checker"),
         }
+    }
+
+    fn field(&mut self, name: &str, field: &str) -> String {
+        let Slot::Scalar(_, ty @ Type::Struct(i)) = self.env[name].clone() else { unreachable!() };
+        let k = self.structs[i].fields.iter().position(|(f, _)| f == field).unwrap();
+        let v = self.load(name);
+        self.val(format!("extractvalue {} {v}, {k}", self.llty(ty)))
+    }
+
+    fn float_op(&mut self, op: BinOp, a: &str, b: &str) -> String {
+        let i = match op {
+            BinOp::Add => "fadd",
+            BinOp::Sub => "fsub",
+            BinOp::Mul => "fmul",
+            BinOp::FDiv => "fdiv",
+            BinOp::Eq => "fcmp oeq",
+            BinOp::Ne => "fcmp une",
+            BinOp::Lt => "fcmp olt",
+            BinOp::Le => "fcmp ole",
+            BinOp::Gt => "fcmp ogt",
+            BinOp::Ge => "fcmp oge",
+            _ => unreachable!(),
+        };
+        self.val(format!("{i} double {a}, {b}"))
     }
 
     fn compare(&mut self, op: BinOp, ty: &str, a: &str, b: &str) -> String {
@@ -523,20 +613,31 @@ impl<'a> Gen<'a> {
     }
 
     fn call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> String {
-        let callee: &Function = self.fns[name];
+        let Some(&callee) = self.fns.get(name) else {
+            // struct constructor
+            let ty = self.llty(self.type_of(e));
+            let mut v = String::from("undef");
+            for (k, a) in args.iter().enumerate() {
+                let x = self.expr(a);
+                let xt = self.llty(self.type_of(a));
+                v = self.val(format!("insertvalue {ty} {v}, {xt} {x}, {k}"));
+            }
+            return v;
+        };
         let mut passed = Vec::new();
         let mut inner = HashMap::new();
         for (a, p) in args.iter().zip(&callee.params) {
-            if p.ty == Type::List {
+            if let Type::List(_) = p.ty {
                 let ExprKind::Var(n) = &a.kind else { unreachable!() };
-                let Slot::List { ptr, len } = self.env[n].clone() else { unreachable!() };
+                let slot = self.env[n].clone();
+                let Slot::List { ptr, len, .. } = &slot else { unreachable!() };
                 passed.push(format!("ptr {ptr}, i64 {len}"));
-                inner.insert(p.name.clone(), Slot::List { ptr, len });
+                inner.insert(p.name.clone(), slot);
             } else {
                 let v = self.expr(a);
-                let ty = llty(p.ty);
+                let ty = self.llty(p.ty);
                 passed.push(format!("{ty} {v}"));
-                let slot = self.alloca(ty);
+                let slot = self.alloca(&ty);
                 self.line(format!("store {ty} {v}, ptr {slot}"));
                 inner.insert(p.name.clone(), Slot::Scalar(slot, p.ty));
             }
@@ -550,7 +651,7 @@ impl<'a> Gen<'a> {
             }
         }
         self.env = caller;
-        let call = format!("call {} @sl_{name}({})", llty(callee.ret), passed.join(", "));
+        let call = format!("call {} @sl_{name}({})", self.llty(callee.ret), passed.join(", "));
         if callee.ret == Type::Unit {
             self.line(call);
             String::new()
@@ -562,10 +663,21 @@ impl<'a> Gen<'a> {
     /// Evaluate a contract at runtime, using i128 with overflow checks because
     /// contracts mean mathematical integers.
     fn spec(&mut self, e: &Expr) -> String {
-        if self.type_of_spec(e) == Type::I64 {
+        if self.type_of(e) == Type::I64 {
             return self.spec_int(e);
         }
         match &e.kind {
+            ExprKind::Float(v) => float(*v),
+            ExprKind::ToFloat(a) => {
+                let a = self.spec_int(a);
+                self.val(format!("sitofp i128 {a} to double"))
+            }
+            ExprKind::Field(n, field) => self.field(n, field),
+            ExprKind::Neg(a) => {
+                let a = self.spec(a);
+                self.val(format!("fneg double {a}"))
+            }
+            ExprKind::Index(n, i) => self.spec_index(n, i, e.line),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Var(n) => self.load(n),
             ExprKind::Not(a) => {
@@ -574,10 +686,14 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => self.short_circuit(*op, a, b, true),
             ExprKind::Binary(op, a, b) => {
-                let ty = if self.type_of_spec(a) == Type::Bool { "i1" } else { "i128" };
+                let t = self.type_of(a);
                 let a = self.spec(a);
                 let b = self.spec(b);
-                self.compare(*op, ty, &a, &b)
+                match t {
+                    Type::F64 => self.float_op(*op, &a, &b),
+                    Type::Bool => self.compare(*op, "i1", &a, &b),
+                    _ => self.compare(*op, "i128", &a, &b),
+                }
             }
             ExprKind::Call(..) => unreachable!(),
             ExprKind::All { body, var, lo, hi } => {
@@ -616,8 +732,16 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn type_of_spec(&self, e: &Expr) -> Type {
-        self.type_of(e)
+    fn spec_index(&mut self, name: &str, index: &Expr, line: usize) -> String {
+        let i = self.spec_int(index);
+        let Slot::List { ptr, len, elem } = self.env[name].clone() else { unreachable!() };
+        let len = self.val(format!("sext i64 {len} to i128"));
+        let ok = self.val(format!("icmp ult i128 {i}, {len}"));
+        self.guard(&ok, line, "index check in contract");
+        let t = self.val(format!("trunc i128 {i} to i64"));
+        let ty = elem_ty(elem);
+        let p = self.val(format!("getelementptr {ty}, ptr {ptr}, i64 {t}"));
+        self.val(format!("load {ty}, ptr {p}"))
     }
 
     fn spec_int(&mut self, e: &Expr) -> String {
@@ -636,14 +760,11 @@ impl<'a> Gen<'a> {
                 self.checked("i128", "sub", "0", &a, e.line)
             }
             ExprKind::Index(n, i) => {
-                let i = self.spec_int(i);
-                let Slot::List { ptr, len } = self.env[n].clone() else { unreachable!() };
-                let len = self.val(format!("sext i64 {len} to i128"));
-                let ok = self.val(format!("icmp ult i128 {i}, {len}"));
-                self.guard(&ok, e.line, "index check in contract");
-                let t = self.val(format!("trunc i128 {i} to i64"));
-                let p = self.val(format!("getelementptr i64, ptr {ptr}, i64 {t}"));
-                let v = self.val(format!("load i64, ptr {p}"));
+                let v = self.spec_index(n, i, e.line);
+                self.val(format!("sext i64 {v} to i128"))
+            }
+            ExprKind::Field(n, field) => {
+                let v = self.field(n, field);
                 self.val(format!("sext i64 {v} to i128"))
             }
             ExprKind::Binary(op, a, b) => {
