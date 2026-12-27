@@ -111,7 +111,7 @@ class Gen:
 
     def feature(self):
         """A snippet exercising floats, structs, lists of structs, returned lists or spec fns."""
-        kind = self.r.choice(["float", "struct", "items", "returned", "spec"])
+        kind = self.r.choice(["float", "struct", "items", "returned", "spec", "swap", "swap"])
         a, b, c = self.const(), self.const(), self.r.choice([0, 1, 2, 3])
         n = self.fresh("q")
         cmp = self.r.choice(["<", "<=", "==", "!=", ">="])
@@ -138,6 +138,22 @@ class Gen:
                    "    r = zeros(m)", "    for k in range(m):", f"        r[k] = k + {a}", "    return r"]
             return top, [f"{n} = mk{n}({c})", f"for {n}v in {n}:", f"    print({n}v)",
                          f"assert len({n}) {cmp} {self.r.choice([c, 0, 2])}"]
+        if kind == "swap":
+            # A small sort with random mistakes, checked against sortedness and old().
+            body = ["    for i in range(len(xs)):"]
+            if self.r.random() < 0.7:
+                body.append("        invariant all(all(xs[x] <= xs[y] for y in range(x, len(xs))) for x in range(i))")
+            body += ["        m = i", f"        for j in range(i + {self.r.choice([1, 1, 1, 2, 0])}, len(xs)):",
+                     "            invariant i <= m < len(xs)", "            invariant all(xs[m] <= xs[k] for k in range(i, j))",
+                     f"            if xs[j] {self.r.choice(['<', '<', '<=', '>'])} xs[m]:", "                m = j",
+                     self.r.choice(["        swap(xs, i, m)"] * 5 + ["        xs[i] = xs[m]", "        swap(xs, 0, m)",
+                                    "        swap(xs, i, m + 1)", "        swap(xs, i, m)\n        xs[i] += 0"])]
+            ens = self.r.sample([f"ordered{n}(xs)", "permutation(xs, old(xs))", "len(xs) == len(old(xs))",
+                                 "all(xs[k] == old(xs)[k] for k in range(len(xs)))"], self.r.randint(1, 2))
+            top = [f"spec fn ordered{n}(xs: list[i64]) -> bool:", "    return all(xs[k - 1] <= xs[k] for k in range(1, len(xs)))",
+                   f"fn srt{n}(xs: mut list[i64]):"] + [f"    ensures {e}" for e in ens] + body
+            values = ", ".join(str(self.r.randint(-3, 3)) for _ in range(self.r.randint(1, 4)))
+            return top, [f"{n} = [{values}]", f"srt{n}({n})", f"for {n}v in {n}:", f"    print({n}v)"]
         top = ["spec fn sp" + n + "(k: i64) -> i64:", "    requires 0 <= k <= 8", "    if k == 0:",
                f"        return {c}", f"    return sp{n}(k - 1) * 2 - {self.r.choice([0, 1])}",
                f"fn use{n}(k: i64) -> i64:", "    requires 0 <= k <= 8",

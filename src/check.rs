@@ -63,6 +63,12 @@ pub fn check(program: &Program) -> R<Types> {
         for r in &f.requires {
             cx.spec(r)?;
         }
+        // `old(xs)` is the list as it was when the function started.
+        for p in &f.params {
+            if let Type::List(_) = p.ty {
+                cx.vars.insert(format!("$old.{}", p.name), Var { ty: p.ty, mutable: false, owned: false });
+            }
+        }
         if f.ret != Type::Unit {
             cx.vars.insert("result".into(), Var { ty: f.ret, mutable: false, owned: false });
         }
@@ -151,6 +157,15 @@ impl<'a> Ctx<'a> {
                     }
                     self.vars.insert(name.clone(), Var { ty, mutable: true, owned: is_list });
                 }
+                Ok(false)
+            }
+            StmtKind::Swap { name, i, j } => {
+                let v = self.lookup(name, s.line)?;
+                if !matches!(v.ty, Type::List(_)) || !v.mutable {
+                    return Err(err(format!("'{name}' is not a list that may be modified")));
+                }
+                self.expect(i, Type::I64)?;
+                self.expect(j, Type::I64)?;
                 Ok(false)
             }
             StmtKind::FieldAssign { name, field, value } => {
@@ -250,10 +265,13 @@ impl<'a> Ctx<'a> {
     }
 
     fn lookup(&self, name: &str, line: usize) -> R<Var> {
-        self.vars
-            .get(name)
-            .cloned()
-            .ok_or_else(|| Error::new(line, format!("'{name}' is not defined")))
+        self.vars.get(name).cloned().ok_or_else(|| {
+            let msg = match name.strip_prefix("$old.") {
+                Some(n) => format!("old({n}) needs a list parameter and is not allowed in requires"),
+                None => format!("'{name}' is not defined"),
+            };
+            Error::new(line, msg)
+        })
     }
 
     fn expect(&mut self, e: &Expr, want: Type) -> R<()> {
@@ -308,6 +326,9 @@ impl<'a> Ctx<'a> {
             let ExprKind::Var(n) = &a.kind else {
                 return Err(err("a list must be passed by name".into()));
             };
+            if n.starts_with("$old.") {
+                return Err(err("old(...) is only allowed in contracts".into()));
+            }
             let v = self.lookup(n, a.line)?;
             if v.ty != p.ty {
                 return Err(err(format!("'{n}' is not a {}", p.ty.name())));
@@ -350,6 +371,9 @@ impl<'a> Ctx<'a> {
 
     fn expr_inner(&mut self, e: &Expr, spec: bool) -> R<Type> {
         let err = |m: &str| Error::new(e.line, m);
+        if !spec && matches!(&e.kind, ExprKind::Index(n, _) | ExprKind::Len(n) if n.starts_with("$old.")) {
+            return Err(err("old(...) is only allowed in contracts"));
+        }
         let want = |cx: &mut Self, x: &Expr, t: Type| -> R<()> {
             if cx.expr(x, spec)? != t {
                 return Err(Error::new(x.line, format!("expected {}", t.name())));
@@ -363,6 +387,17 @@ impl<'a> Ctx<'a> {
             ExprKind::ToFloat(a) => {
                 want(self, a, Type::I64)?;
                 Type::F64
+            }
+            ExprKind::Permutation(a, b) => {
+                if !spec {
+                    return Err(err("permutation(...) is only allowed in contracts"));
+                }
+                for n in [a, b] {
+                    if self.lookup(n, e.line)?.ty != Type::List(Elem::I64) {
+                        return Err(err("permutation works on list[i64]"));
+                    }
+                }
+                Type::Bool
             }
             ExprKind::Field(base, f) => {
                 let t = self.expr(base, spec)?;

@@ -74,6 +74,8 @@ pub struct Expr {
 pub enum ExprKind {
     Int(i64),
     Float(f64),
+    /// `permutation(a, b)`: the same elements, in any order. Only in contracts.
+    Permutation(String, String),
     /// `float(i)`
     ToFloat(Box<Expr>),
     Field(Box<Expr>, String),
@@ -111,6 +113,12 @@ pub enum StmtKind {
         value: Expr,
         /// Must introduce a new name (element variable of `for x in xs`).
         fresh: bool,
+    },
+    /// `swap(xs, i, j)`
+    Swap {
+        name: String,
+        i: Expr,
+        j: Expr,
     },
     FieldAssign {
         name: String,
@@ -177,5 +185,7 @@ pub struct StructDef {
 pub struct Program {
     pub structs: Vec<StructDef>,
     pub specs: Vec<Function>,
+    /// Boolean spec functions, already expanded into the contracts.
+    pub predicates: Vec<Function>,
     pub fns: Vec<Function>,
 }

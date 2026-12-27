@@ -9,6 +9,7 @@ pub fn render(src: &str, program: &Program, unproven: &[(usize, String)]) -> Str
     // Where each top level item starts, to know which lines belong to it.
     let mut starts: Vec<usize> = program.fns.iter().chain(&program.specs).map(|f| f.line).collect();
     starts.extend(program.structs.iter().map(|s| s.line));
+    starts.extend(program.predicates.iter().map(|p| p.line));
     starts.sort_unstable();
     let end = |start: usize| starts.iter().find(|s| **s > start).map_or(lines.len() + 1, |s| *s);
     let block = |start: usize| {
@@ -29,7 +30,7 @@ pub fn render(src: &str, program: &Program, unproven: &[(usize, String)]) -> Str
         out.push_str(&block(s.line));
         out.push('\n');
     }
-    for f in &program.specs {
+    for f in program.specs.iter().chain(&program.predicates) {
         out.push_str(&block(f.line));
         out.push('\n');
     }

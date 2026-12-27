@@ -1,6 +1,7 @@
 mod ast;
 mod check;
 mod codegen;
+mod inline;
 mod lexer;
 mod parser;
 mod review;
@@ -22,7 +23,7 @@ impl Error {
     }
 }
 
-const USAGE: &str = "Sloop 0.3
+const USAGE: &str = "Sloop 0.4
 
   sloop check <file.sloop>              check types, effects and contracts
   sloop review <file.sloop>             show only what a human needs to read
@@ -79,7 +80,8 @@ fn compile(path: &str, o: &Opts, review: bool) -> Result<String, ()> {
     let fail = |e: Error| say(o, "error", path, e.line, &e.msg);
     let src = std::fs::read_to_string(path).map_err(|e| fail(Error::new(0, e.to_string())))?;
     let toks = lexer::lex(&src).map_err(|(l, m)| fail(Error::new(l, m)))?;
-    let program = parser::Parser::new(toks).program().map_err(fail)?;
+    let mut program = parser::Parser::new(toks).program().map_err(fail)?;
+    inline::expand(&mut program).map_err(fail)?;
     let types = check::check(&program).map_err(fail)?;
     let specs = spec::tables(&program.specs).map_err(fail)?;
     let report = if o.no_verify {

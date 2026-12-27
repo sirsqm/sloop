@@ -3,7 +3,7 @@
 Reads like Python, compiles natively through LLVM and verifies contracts with Z3.
 Made for code that AI writes and humans review.
 
-> **Status: 0.3, an early prototype.** Not for real applications.
+> **Status: 0.4, an early prototype.** Not for real applications.
 
 ```python
 fn maximum(xs: list[i64]) -> i64:
@@ -59,6 +59,27 @@ warning: not proven: no overflow; fails for a = 4611686018427387904, b = 1 (chec
 Inside loops these values describe a state the prover cannot rule out. A missing
 `invariant` can cause this even if the program never reaches that state.
 
+## Saying what sorting means
+
+A `spec fn` returning `bool` names a condition. `old(xs)` is a list as it was when the
+function started, and `permutation(a, b)` means "the same elements in any order".
+
+```python
+spec fn sorted(xs: list[i64]) -> bool:
+    return all(xs[k - 1] <= xs[k] for k in range(1, len(xs)))
+
+fn sort(xs: mut list[i64]):
+    ensures sorted(xs)
+    ensures permutation(xs, old(xs))
+```
+
+The selection sort in `examples/sort.sloop` is fully proven. Permutation is proven for code
+that changes a list only through `swap(xs, i, j)`: swaps keep the elements by construction.
+Code that moves elements by assignment (as a classic insertion sort does) cannot be proven
+this way; it gets a runtime check that compares sorted copies.
+
+A boolean `spec fn` is one `return` and may use earlier ones, but not itself.
+
 ## Benchmarks
 
 `python3 bench/run.py` builds 13 programs in Sloop, C and safe Rust, checks that all
@@ -102,7 +123,7 @@ Every variant is built with three code layouts and the median is reported.
 `python3 fuzz/fuzz.py 2000` generates random programs and runs each with proofs and with
 `--no-verify`. Any difference in output, exit code or failure message is a bug. It has
 already found one: an optimization removed a needed division-by-zero check. Passing the
-fuzzer is evidence, not a proof. It also covers floats, structs, lists of structs, returned lists and spec functions.
+fuzzer is evidence, not a proof. It also covers floats, structs, lists of structs, returned lists, spec functions and in-place sorting.
 
 ## Getting started
 
@@ -123,6 +144,7 @@ cargo test --release
 | Types | `i64`, `f64`, `bool`, `list[...]` of i64, f64 or structs, `mut list[...]`, structs |
 | Creating lists | `xs = [1, 2, 3]`, `xs = zeros(n)`, `xs: list[f64] = zeros(n)` (only directly in the function body); functions may return them |
 | Control flow | `if` / `elif` / `else`, `while`, `for i in range(a, b)`, `for x in xs`, `return` |
+| Lists | `swap(xs, i, j)`; in contracts `old(xs)` and `permutation(a, b)` (i64) |
 | Arithmetic | `+ - * // %` on i64 (floor division as in Python), `+ - * /` on f64, `float(i)`, chained comparisons |
 | Contracts | `requires`, `ensures`, `invariant`, `assert`, `result`, `all(... for i in range(...))` |
 | Effects | `uses io` is required for `print`, also indirectly |
@@ -161,7 +183,7 @@ One Z3 process serves all obligations. Successful proofs are cached in `~/.cache
 ## Next
 
 1. Lists of structs with a selectable layout (struct of arrays)
-2. `spec fn` over lists, so that sorting and searching can be specified
+2. Proving permutation for code that moves elements by assignment
 3. Inductive bounds without a fixed range
 4. Modules and calling C libraries
 

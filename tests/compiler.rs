@@ -211,3 +211,47 @@ fn review_hides_bodies_and_shows_gaps() {
     assert!(text.contains("ensures result > a") && text.contains("NOT PROVEN"), "{text}");
     assert!(!text.contains("secret = a"), "{text}");
 }
+
+const SORTED: &str = "spec fn sorted(xs: list[i64]) -> bool:\n    return all(xs[k - 1] <= xs[k] for k in range(1, len(xs)))\n";
+
+#[test]
+fn sorting_is_proven() {
+    let src = std::fs::read_to_string("examples/sort.sloop").unwrap();
+    prints("sort", &src, "1\n2\n5\n5\n9\n");
+}
+
+/// Broken "sorts" that must all be caught.
+#[test]
+fn broken_sorts() {
+    let spec = "    ensures sorted(xs)\n    ensures permutation(xs, old(xs))\n";
+    let call = "fn main() uses io:\n    a = [3, 2, 1]\n    f(a)\n";
+    let case = |name: &str, body: &str| traps(name, &format!("{SORTED}fn f(xs: mut list[i64]):\n{spec}{body}{call}"));
+    case("does_nothing", "    return\n");
+    // sorted, but the elements are lost
+    case("overwrites", "    for i in range(len(xs)):\n        xs[i] = 0\n");
+    // same elements, but only partly sorted
+    case("one_swap", "    if len(xs) > 1:\n        swap(xs, 0, 1)\n");
+    case("duplicates", "    if len(xs) == 3:\n        xs[0] = 1\n        xs[1] = 2\n        xs[2] = 2\n");
+    case("swap_out_of_range", "    swap(xs, 0, len(xs))\n");
+}
+
+#[test]
+fn old_and_permutation() {
+    prints(
+        "old_values",
+        "fn inc(xs: mut list[i64]):\n    requires len(xs) == 2\n    requires all(0 <= xs[k] < 10 for k in range(2))\n    ensures all(xs[k] == old(xs)[k] + 1 for k in range(2))\n    xs[0] += 1\n    xs[1] += 1\nfn main() uses io:\n    a = [1, 2]\n    inc(a)\n    print(a[1])\n",
+        "3\n",
+    );
+    traps("old_wrong", "fn f(xs: mut list[i64]):\n    requires len(xs) == 1\n    ensures xs[0] == old(xs)[0]\n    xs[0] = 7\nfn main() uses io:\n    a = [1]\n    f(a)\n");
+    traps("call_loses_elements", &format!("fn zero(xs: mut list[i64]):\n    for i in range(len(xs)):\n        xs[i] = 0\nfn f(xs: mut list[i64]):\n    ensures permutation(xs, old(xs))\n    for r in range(1):\n        zero(xs)\n{}", "fn main() uses io:\n    a = [1]\n    f(a)\n"));
+    rejects("old_in_code", "fn f(xs: list[i64]) uses io:\n    print(old(xs)[0])\n", "only allowed in contracts");
+    rejects("old_in_requires", "fn f(xs: list[i64]):\n    requires len(old(xs)) > 0\n    return\n", "old(xs)");
+    rejects("recursive_predicate", "spec fn p(n: i64) -> bool:\n    return p(n)\nfn f():\n    assert True\n    return\nfn g(n: i64):\n    requires p(n)\n    return\n", "must not call itself");
+}
+
+/// A bound variable in a predicate must not capture an argument of the same name.
+#[test]
+fn predicate_names_do_not_capture() {
+    let pred = "spec fn below(xs: list[i64], limit: i64) -> bool:\n    return all(xs[k] < limit for k in range(len(xs)))\n";
+    traps("capture", &format!("{pred}fn f(xs: list[i64], k: i64):\n    requires k == 0\n    ensures below(xs, k)\n    return\nfn main() uses io:\n    a = [1]\n    f(a, 0)\n"));
+}

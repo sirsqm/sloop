@@ -7,7 +7,7 @@ use crate::Error;
 const KEYWORDS: &[&str] = &[
     "fn", "if", "elif", "else", "while", "for", "in", "return", "assert", "requires", "ensures",
     "invariant", "uses", "mut", "and", "or", "not", "True", "False", "len", "range", "print",
-    "zeros", "all", "result", "struct", "spec", "float", "i64", "f64", "bool", "list",
+    "zeros", "all", "result", "struct", "spec", "old", "swap", "permutation", "float", "i64", "f64", "bool", "list",
 ];
 
 pub struct Parser {
@@ -108,7 +108,7 @@ impl Parser {
                 fns.push(self.function()?);
             }
         }
-        Ok(Program { structs: std::mem::take(&mut self.structs), specs, fns })
+        Ok(Program { structs: std::mem::take(&mut self.structs), specs, predicates: Vec::new(), fns })
     }
 
     fn struct_def(&mut self) -> R<()> {
@@ -328,6 +328,16 @@ impl Parser {
         }
         if self.eat_kw("assert") {
             return Ok(StmtKind::Assert(self.expr()?));
+        }
+        if self.eat_kw("swap") {
+            self.sym("(")?;
+            let name = self.name()?;
+            self.sym(",")?;
+            let i = self.expr()?;
+            self.sym(",")?;
+            let j = self.expr()?;
+            self.sym(")")?;
+            return Ok(StmtKind::Swap { name, i, j });
         }
         if self.eat_kw("print") {
             self.sym("(")?;
@@ -565,6 +575,14 @@ impl Parser {
             self.sym(")")?;
             return Ok(self.mk(line, ExprKind::Len(n)));
         }
+        if self.eat_kw("permutation") {
+            self.sym("(")?;
+            let a = self.name_or_result()?;
+            self.sym(",")?;
+            let b = self.name_or_result()?;
+            self.sym(")")?;
+            return Ok(self.mk(line, ExprKind::Permutation(a, b)));
+        }
         if self.eat_kw("zeros") {
             self.sym("(")?;
             let n = self.expr()?;
@@ -604,7 +622,12 @@ impl Parser {
     }
 
     fn name_or_result(&mut self) -> R<String> {
-        if self.eat_kw("result") {
+        if self.eat_kw("old") {
+            self.sym("(")?;
+            let n = self.name()?;
+            self.sym(")")?;
+            Ok(format!("$old.{n}"))
+        } else if self.eat_kw("result") {
             Ok("result".into())
         } else {
             self.name()

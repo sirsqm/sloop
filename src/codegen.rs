@@ -28,6 +28,8 @@ struct Gen<'a> {
     n: usize,
     env: HashMap<String, Slot>,
     heap: Vec<String>,
+    /// Parameters whose `old(...)` copy is actually read by a runtime check.
+    old_used: HashSet<String>,
 }
 
 fn elem_ty(e: Elem, structs: &[StructDef]) -> String {
@@ -69,6 +71,7 @@ pub fn emit(program: &Program, types: &Types, specs: &[SpecTable], proven: &Hash
             n: 0,
             env: HashMap::new(),
             heap: Vec::new(),
+            old_used: HashSet::new(),
         };
         g.function(&mut body);
     }
@@ -90,6 +93,53 @@ pub fn emit(program: &Program, types: &Types, specs: &[SpecTable], proven: &Hash
          @.str = private constant [4 x i8] c\"%s\\0A\\00\"\n\
          @.true = private constant [5 x i8] c\"True\\00\"\n\
          @.false = private constant [6 x i8] c\"False\\00\"\n\
+         declare ptr @malloc(i64)\n\
+         declare i32 @memcmp(ptr, ptr, i64)\n\
+         declare void @qsort(ptr, i64, i64, ptr)\n\
+         declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n\
+         @.oom = private constant [21 x i8] c\"sloop: out of memory\\00\"\n\
+         define internal ptr @sl_copy(ptr %src, i64 %n, i64 %size) {\n\
+         \x20 %raw = mul i64 %n, %size\n\
+         \x20 %empty = icmp eq i64 %raw, 0\n\
+         \x20 %bytes = select i1 %empty, i64 1, i64 %raw\n\
+         \x20 %p = call ptr @malloc(i64 %bytes)\n\
+         \x20 %bad = icmp eq ptr %p, null\n\
+         \x20 br i1 %bad, label %fail, label %ok\n\
+         fail:\n\
+         \x20 call void @sl_fail(ptr @.oom)\n\
+         \x20 unreachable\n\
+         ok:\n\
+         \x20 call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %src, i64 %raw, i1 false)\n\
+         \x20 ret ptr %p\n\
+         }\n\
+         define internal i32 @sl_order(ptr %a, ptr %b) {\n\
+         \x20 %x = load i64, ptr %a\n\
+         \x20 %y = load i64, ptr %b\n\
+         \x20 %gt = icmp sgt i64 %x, %y\n\
+         \x20 %lt = icmp slt i64 %x, %y\n\
+         \x20 %g = zext i1 %gt to i32\n\
+         \x20 %l = zext i1 %lt to i32\n\
+         \x20 %r = sub i32 %g, %l\n\
+         \x20 ret i32 %r\n\
+         }\n\
+         ; same elements: sort copies of both and compare\n\
+         define internal i1 @sl_permutation(ptr %a, i64 %m, ptr %b, i64 %n) {\n\
+         \x20 %same = icmp eq i64 %m, %n\n\
+         \x20 br i1 %same, label %cmp, label %no\n\
+         no:\n\
+         \x20 ret i1 false\n\
+         cmp:\n\
+         \x20 %x = call ptr @sl_copy(ptr %a, i64 %m, i64 8)\n\
+         \x20 %y = call ptr @sl_copy(ptr %b, i64 %n, i64 8)\n\
+         \x20 call void @qsort(ptr %x, i64 %m, i64 8, ptr @sl_order)\n\
+         \x20 call void @qsort(ptr %y, i64 %n, i64 8, ptr @sl_order)\n\
+         \x20 %bytes = mul i64 %m, 8\n\
+         \x20 %d = call i32 @memcmp(ptr %x, ptr %y, i64 %bytes)\n\
+         \x20 call void @free(ptr %x)\n\
+         \x20 call void @free(ptr %y)\n\
+         \x20 %r = icmp eq i32 %d, 0\n\
+         \x20 ret i1 %r\n\
+         }\n\
          define internal void @sl_fail(ptr %msg) noreturn cold {\n\
          \x20 call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @.str, ptr %msg)\n\
          \x20 call void @exit(i32 101)\n\
@@ -192,6 +242,8 @@ impl<'a> Gen<'a> {
                 let ro = if p.mutable { "" } else { " readonly" };
                 params.push(format!("ptr noalias{ro} %p{i}, i64 %n{i}"));
                 self.env.insert(p.name.clone(), Slot::List { ptr: format!("%p{i}"), len: format!("%n{i}"), elem });
+                let old = Slot::List { ptr: format!("%old.{}", p.name), len: format!("%n{i}"), elem };
+                self.env.insert(format!("$old.{}", p.name), old);
             } else {
                 let ty = self.llty(p.ty);
                 params.push(format!("{ty} %p{i}"));
@@ -202,6 +254,17 @@ impl<'a> Gen<'a> {
         }
         if self.block(&f.body) {
             self.finish(f.id, f.line, None);
+        }
+        // Copy a list on entry only if some runtime check reads its old value.
+        for (i, p) in f.params.iter().enumerate() {
+            let Type::List(elem) = p.ty else { continue };
+            let size = elem_ty(elem, self.structs);
+            let rhs = if self.old_used.contains(&p.name) {
+                format!("call ptr @sl_copy(ptr %p{i}, i64 %n{i}, i64 ptrtoint (ptr getelementptr ({size}, ptr null, i32 1) to i64))")
+            } else {
+                "getelementptr i8, ptr null, i64 0".to_string()
+            };
+            writeln!(self.allocas, "  %old.{} = {rhs}", p.name).unwrap();
         }
         writeln!(
             module,
@@ -244,6 +307,11 @@ impl<'a> Gen<'a> {
             }
         }
         self.env.remove("result");
+        for p in &f.params {
+            if let Type::List(_) = p.ty {
+                self.line(format!("call void @free(ptr %old.{})", p.name));
+            }
+        }
         for p in self.heap.clone() {
             if Some(&p) != keep.as_ref() {
                 self.line(format!("call void @free(ptr {p})"));
@@ -269,9 +337,17 @@ impl<'a> Gen<'a> {
     }
 
     /// Address and element type of `name[idx]`.
-    fn element(&mut self, name: &str, idx: &str, id: usize, line: usize) -> (String, String) {
+    fn list(&mut self, name: &str) -> (String, String, Elem) {
+        if let Some(n) = name.strip_prefix("$old.") {
+            self.old_used.insert(n.to_string());
+        }
         let Slot::List { ptr, len, elem } = self.env[name].clone() else { unreachable!() };
-        let inb = if self.is_proven(id, Kind::Bounds) {
+        (ptr, len, elem)
+    }
+
+    fn element(&mut self, name: &str, idx: &str, key: Key, line: usize) -> (String, String) {
+        let Slot::List { ptr, len, elem } = self.env[name].clone() else { unreachable!() };
+        let inb = if self.is_proven(key.0, key.1) {
             "inbounds "
         } else {
             // the unsigned comparison also covers negative indices
@@ -337,6 +413,16 @@ impl<'a> Gen<'a> {
                     }
                 }
             }
+            StmtKind::Swap { name, i, j } => {
+                let i = self.expr(i);
+                let j = self.expr(j);
+                let (p, ty) = self.element(name, &i, (s.id, Kind::Bounds), s.line);
+                let (q, _) = self.element(name, &j, (s.id, Kind::Bounds2), s.line);
+                let a = self.val(format!("load {ty}, ptr {p}"));
+                let b = self.val(format!("load {ty}, ptr {q}"));
+                self.line(format!("store {ty} {b}, ptr {p}"));
+                self.line(format!("store {ty} {a}, ptr {q}"));
+            }
             StmtKind::FieldAssign { name, field, value } => {
                 let v = self.expr(value);
                 let Slot::Scalar(slot, ty @ Type::Struct(i)) = self.env[name].clone() else { unreachable!() };
@@ -350,7 +436,7 @@ impl<'a> Gen<'a> {
             StmtKind::IndexAssign { name, field, index, value } => {
                 let i = self.expr(index);
                 let v = self.expr(value);
-                let (mut p, mut ty) = self.element(name, &i, s.id, s.line);
+                let (mut p, mut ty) = self.element(name, &i, (s.id, Kind::Bounds), s.line);
                 if let Some(field) = field {
                     let Slot::List { elem: Elem::Struct(n), .. } = self.env[name] else { unreachable!() };
                     let k = self.structs[n].fields.iter().position(|(f, _)| f == field).unwrap();
@@ -545,7 +631,7 @@ impl<'a> Gen<'a> {
             }
             ExprKind::Index(n, i) => {
                 let i = self.expr(i);
-                let (p, ty) = self.element(n, &i, e.id, e.line);
+                let (p, ty) = self.element(n, &i, (e.id, Kind::Bounds), e.line);
                 self.val(format!("load {ty}, ptr {p}"))
             }
             ExprKind::Len(n) => match &self.env[n] {
@@ -700,6 +786,11 @@ impl<'a> Gen<'a> {
                 self.val(format!("fneg double {a}"))
             }
             ExprKind::Index(n, i) => self.spec_index(n, i, e.line),
+            ExprKind::Permutation(a, b) => {
+                let (p, m, _) = self.list(a);
+                let (q, n, _) = self.list(b);
+                self.val(format!("call i1 @sl_permutation(ptr {p}, i64 {m}, ptr {q}, i64 {n})"))
+            }
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Var(n) => self.load(n),
             ExprKind::Not(a) => {
@@ -755,7 +846,7 @@ impl<'a> Gen<'a> {
 
     fn spec_index(&mut self, name: &str, index: &Expr, line: usize) -> String {
         let i = self.spec_int(index);
-        let Slot::List { ptr, len, elem } = self.env[name].clone() else { unreachable!() };
+        let (ptr, len, elem) = self.list(name);
         let len = self.val(format!("sext i64 {len} to i128"));
         let ok = self.val(format!("icmp ult i128 {i}, {len}"));
         self.guard(&ok, line, "index check in contract");

@@ -16,6 +16,8 @@ pub enum Kind {
     Overflow,
     DivZero,
     Bounds,
+    /// The second index of a swap.
+    Bounds2,
     Size,
     Assert,
     Requires(usize),
@@ -40,7 +42,8 @@ pub struct Report {
 #[derive(Clone)]
 enum Val {
     Scalar(String, Type),
-    List { data: String, len: String, elem: Elem },
+    /// `bag` stands for the multiset of elements. Swaps keep it, writes replace it.
+    List { data: String, len: String, elem: Elem, bag: String },
 }
 
 impl Val {
@@ -99,7 +102,7 @@ struct Verifier<'a> {
 pub fn verify(program: &Program, types: &Types, specs: &[SpecTable], use_cache: bool) -> R<Report> {
     let map: HashMap<&str, &Function> = program.fns.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut solver = Solver::new(use_cache);
-    let mut prelude = String::new();
+    let mut prelude = String::from("(declare-sort Bag 0)\n");
     for s in &program.structs {
         let fields: Vec<String> = s.fields.iter().map(|(n, t)| format!("({}.{n} {})", s.name, sort_of(*t, &program.structs))).collect();
         prelude.push_str(&format!("(declare-datatypes ((S_{0} 0)) (((mk-{0} {1}))))\n", s.name, fields.join(" ")));
@@ -183,7 +186,12 @@ impl<'a> Verifier<'a> {
         let data = self.constant(hint, &sort);
         let len = self.constant(&format!("{hint}_len"), "Int");
         self.assume.push(format!("(<= 0 {len} 1152921504606846975)"));
-        Val::List { data, len, elem }
+        let bag = self.bag(hint);
+        Val::List { data, len, elem, bag }
+    }
+
+    fn bag(&mut self, hint: &str) -> String {
+        self.constant(&format!("{hint}_bag"), "Bag")
     }
 
     fn fresh_value(&mut self, hint: &str, ty: Type) -> Val {
@@ -284,6 +292,9 @@ impl<'a> Verifier<'a> {
         let f = self.f;
         for p in &f.params {
             let v = self.fresh_value(&p.name, p.ty);
+            if let Val::List { .. } = v {
+                self.env.insert(format!("$old.{}", p.name), v.clone());
+            }
             self.env.insert(p.name.clone(), v);
         }
         for r in &f.requires {
@@ -367,7 +378,8 @@ impl<'a> Verifier<'a> {
                             data = self.define(name, &sort, &format!("(store {data} {i} {v})"));
                         }
                         let len = items.len().to_string();
-                        self.env.insert(name.clone(), Val::List { data, len, elem });
+                        let bag = self.bag(name);
+                        self.env.insert(name.clone(), Val::List { data, len, elem, bag });
                     }
                     (ExprKind::Zeros(n), Type::List(elem)) => {
                         let n = self.expr(n, false)?;
@@ -377,7 +389,8 @@ impl<'a> Verifier<'a> {
                         let zero = self.zero(elem.ty());
                         let data = self.define(name, &sort, &format!("((as const {sort}) {zero})"));
                         let len = self.define(name, "Int", &n);
-                        self.env.insert(name.clone(), Val::List { data, len, elem });
+                        let bag = self.bag(name);
+                        self.env.insert(name.clone(), Val::List { data, len, elem, bag });
                     }
                     (ExprKind::Call(f, args), Type::List(_)) => {
                         let v = self.call(value, f, args)?;
@@ -398,7 +411,7 @@ impl<'a> Verifier<'a> {
             StmtKind::IndexAssign { name, field, index, value } => {
                 let i = self.expr(index, false)?;
                 let v = self.expr(value, false)?;
-                let Val::List { data, len, elem } = self.env[name].clone() else { unreachable!() };
+                let Val::List { data, len, elem, .. } = self.env[name].clone() else { unreachable!() };
                 let goal = format!("(and (<= 0 {i}) (< {i} {len}))");
                 self.oblige((s.id, Kind::Bounds), s.line, goal, &format!("index into '{name}' is valid"))?;
                 let sort = self.sort(Type::List(elem));
@@ -407,7 +420,21 @@ impl<'a> Verifier<'a> {
                     _ => v,
                 };
                 let data = self.define(name, &sort, &format!("(store {data} {i} {v})"));
-                self.env.insert(name.clone(), Val::List { data, len, elem });
+                let bag = self.bag(name);
+                self.env.insert(name.clone(), Val::List { data, len, elem, bag });
+            }
+            StmtKind::Swap { name, i, j } => {
+                let i = self.expr(i, false)?;
+                let j = self.expr(j, false)?;
+                let Val::List { data, len, elem, bag } = self.env[name].clone() else { unreachable!() };
+                for (kind, k) in [(Kind::Bounds, &i), (Kind::Bounds2, &j)] {
+                    let goal = format!("(and (<= 0 {k}) (< {k} {len}))");
+                    self.oblige((s.id, kind), s.line, goal, &format!("index into '{name}' is valid"))?;
+                }
+                let sort = self.sort(Type::List(elem));
+                let term = format!("(store (store {data} {i} (select {data} {j})) {j} (select {data} {i}))");
+                let data = self.define(name, &sort, &term);
+                self.env.insert(name.clone(), Val::List { data, len, elem, bag });
             }
             StmtKind::If { cond, then, els } => {
                 let c = self.expr(cond, false)?;
@@ -515,10 +542,11 @@ impl<'a> Verifier<'a> {
                     let term = format!("(ite {cond} {a} {b})");
                     self.set_scalar(&name, *ty, &term);
                 }
-                (Val::List { data: a, len, elem }, Val::List { data: b, .. }) if a != b => {
+                (Val::List { data: a, len, elem, bag: x }, Val::List { data: b, bag: y, .. }) if a != b => {
                     let sort = self.sort(Type::List(*elem));
                     let data = self.define(&name, &sort, &format!("(ite {cond} {a} {b})"));
-                    self.env.insert(name, Val::List { data, len: len.clone(), elem: *elem });
+                    let bag = if x == y { x.clone() } else { self.define(&name, "Bag", &format!("(ite {cond} {x} {y})")) };
+                    self.env.insert(name, Val::List { data, len: len.clone(), elem: *elem, bag });
                 }
                 _ => {}
             }
@@ -529,16 +557,20 @@ impl<'a> Verifier<'a> {
     fn havoc(&mut self, body: &[Stmt]) {
         let mut names = std::collections::BTreeSet::new();
         changed(body, self.fns, &mut names);
+        // Lists that are only swapped keep their elements.
+        let mut rewritten = std::collections::BTreeSet::new();
+        overwritten(body, self.fns, &mut rewritten);
         for n in names {
             match self.env.get(&n).cloned() {
                 Some(Val::Scalar(_, ty)) => {
                     let v = self.fresh_scalar(&n, ty);
                     self.env.insert(n, Val::Scalar(v, ty));
                 }
-                Some(Val::List { len, elem, .. }) => {
+                Some(Val::List { len, elem, bag, .. }) => {
                     let sort = self.sort(Type::List(elem));
                     let data = self.constant(&n, &sort);
-                    self.env.insert(n, Val::List { data, len, elem });
+                    let bag = if rewritten.contains(&n) { self.bag(&n) } else { bag };
+                    self.env.insert(n, Val::List { data, len, elem, bag });
                 }
                 None => {} // created inside the body
             }
@@ -682,7 +714,7 @@ impl<'a> Verifier<'a> {
             }
             ExprKind::Index(n, i) => {
                 let i = self.expr(i, spec)?;
-                let Val::List { data, len, elem } = self.env[n].clone() else { unreachable!() };
+                let Val::List { data, len, elem, .. } = self.env[n].clone() else { unreachable!() };
                 let goal = format!("(and (<= 0 {i}) (< {i} {len}))");
                 if spec {
                     self.must(e.line, goal, &format!("index into '{n}' may be out of bounds"))?;
@@ -696,6 +728,12 @@ impl<'a> Verifier<'a> {
                     }
                     v
                 }
+            }
+            ExprKind::Permutation(a, b) => {
+                let (Val::List { bag: x, len: m, .. }, Val::List { bag: y, len: n, .. }) = (&self.env[a], &self.env[b]) else {
+                    unreachable!()
+                };
+                format!("(and (= {x} {y}) (= {m} {n}))")
             }
             ExprKind::Len(n) => match &self.env[n] {
                 Val::List { len, .. } => len.clone(),
@@ -748,6 +786,9 @@ impl<'a> Verifier<'a> {
                 (ExprKind::Var(n), Type::List(_)) => self.env[n].clone(),
                 _ => Val::Scalar(self.expr(a, false)?, p.ty),
             };
+            if let Val::List { .. } = v {
+                inner.insert(format!("$old.{}", p.name), v.clone());
+            }
             inner.insert(p.name.clone(), v);
         }
         let caller = std::mem::replace(&mut self.env, inner);
@@ -765,7 +806,8 @@ impl<'a> Verifier<'a> {
                 let Val::List { len, elem, .. } = self.env[n].clone() else { unreachable!() };
                 let sort = self.sort(p.ty);
                 let data = self.constant(n, &sort);
-                let v = Val::List { data, len, elem };
+                let bag = self.bag(n);
+                let v = Val::List { data, len, elem, bag };
                 self.env.insert(n.clone(), v.clone());
                 inner.insert(p.name.clone(), v);
             }
@@ -806,7 +848,7 @@ fn changed(stmts: &[Stmt], fns: &HashMap<&str, &Function>, out: &mut std::collec
                 out.insert(name.clone());
                 calls(value, fns, out);
             }
-            StmtKind::IndexAssign { name, .. } | StmtKind::FieldAssign { name, .. } => {
+            StmtKind::IndexAssign { name, .. } | StmtKind::FieldAssign { name, .. } | StmtKind::Swap { name, .. } => {
                 out.insert(name.clone());
             }
             StmtKind::Call(c) => calls(c, fns, out),
@@ -815,6 +857,27 @@ fn changed(stmts: &[Stmt], fns: &HashMap<&str, &Function>, out: &mut std::collec
                 changed(els, fns, out);
             }
             StmtKind::While { body, .. } | StmtKind::For { body, .. } => changed(body, fns, out),
+            _ => {}
+        }
+    }
+}
+
+/// Lists whose elements may be replaced: written by index, or passed as `mut`.
+fn overwritten(stmts: &[Stmt], fns: &HashMap<&str, &Function>, out: &mut std::collections::BTreeSet<String>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::IndexAssign { name, .. } => {
+                out.insert(name.clone());
+            }
+            StmtKind::Assign { .. } | StmtKind::Call(_) => {
+                // Calls to functions with `mut` parameters are the only other writers.
+                changed(std::slice::from_ref(s), fns, out);
+            }
+            StmtKind::If { then, els, .. } => {
+                overwritten(then, fns, out);
+                overwritten(els, fns, out);
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => overwritten(body, fns, out),
             _ => {}
         }
     }
